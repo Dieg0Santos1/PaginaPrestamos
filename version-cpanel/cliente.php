@@ -195,8 +195,11 @@ h3{font-size:16px;line-height:1.3;margin-bottom:0}
 .stat strong{display:block;font-size:clamp(21px,4vw,27px);line-height:1.2;letter-spacing:-.035em}
 .section-heading{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin:0 0 12px}
 .section-heading span{font-size:13px;color:var(--muted)}
+.loan-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
 .loan-card,.panel{background:white;border:1px solid var(--line);border-radius:18px;box-shadow:0 5px 18px rgba(24,68,58,.035)}
 .loan-card{overflow:hidden;margin-bottom:12px}
+.loan-grid .loan-card{margin-bottom:0;min-width:0}
+.loan-grid .loan-card:only-child{grid-column:1/-1}
 .loan-head{padding:18px 20px;display:flex;justify-content:space-between;gap:12px;align-items:start;background:#fbfefd}
 .loan-head p{color:var(--muted);font-size:13px;margin:4px 0 0}
 .loan-balance{text-align:right;white-space:nowrap}
@@ -238,6 +241,7 @@ input[type=file]::file-selector-button{border:0;border-radius:7px;background:#e3
 .login-wrap .panel{padding:28px}
 .login-wrap .primary{margin-top:20px}
 footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
+@media(max-width:720px){.loan-grid{grid-template-columns:1fr}}
 @media(max-width:580px){main{padding:18px 12px 34px}.topbar{margin-bottom:25px}.stats{gap:8px;margin-bottom:26px}.stat{padding:14px}.stat::before{margin-bottom:10px}.loan-head{padding:16px}.installments{padding:0 16px}.panel{padding:18px}.fields{grid-template-columns:1fr;gap:0}.loan-balance strong{font-size:15px}}
 </style>
 </head>
@@ -276,6 +280,7 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
 <section aria-labelledby="loans-title">
   <div class="section-heading"><h2 id="loans-title">Mis préstamos</h2><span><?= count($loanCards) ?> <?= count($loanCards) === 1 ? 'préstamo' : 'préstamos' ?></span></div>
   <?php if (!$loanCards): ?><p class="empty">Aún no tienes préstamos registrados.</p><?php endif; ?>
+  <div class="loan-grid">
   <?php foreach ($loanCards as $card): ?>
   <?php $frequencyLabel = ['week'=>'Semanal','fortnight'=>'Quincenal','month'=>'Mensual'][$card['loan']['frequency']] ?? 'Préstamo'; ?>
   <article class="loan-card">
@@ -294,6 +299,7 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
     </ol>
   </article>
   <?php endforeach; ?>
+  </div>
 </section>
 <section class="panel" aria-labelledby="upload-title">
   <p class="eyebrow">Pagos</p>
