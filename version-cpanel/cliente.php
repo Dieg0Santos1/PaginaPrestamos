@@ -11,6 +11,7 @@ if (empty($_SERVER['HTTPS']) || $_SERVER['HTTPS'] === 'off') {
 }
 $path = dirname(__DIR__, 2).'/prestamos-config.php';
 $config = is_readable($path) ? require $path : [];
+require_once __DIR__.'/prestamos-yape-service.php';
 if (!isset($config['host'], $config['database'], $config['user'], $config['password'])) {
     http_response_code(503);
     exit('Falta configurar la base de datos.');
@@ -106,7 +107,28 @@ try {
                 $insert = $db->prepare('INSERT INTO comprobantes_yape
                     (dni, prestamo_id, monto_centimos, imagen, imagen_tipo) VALUES (?, ?, ?, ?, ?)');
                 $insert->execute([$dni, $loanId, $cents, $image, $type]);
-                header('Location: cliente.php?enviado=1', true, 303);
+                $proofId = (int) $db->lastInsertId();
+                $registeredAutomatically = false;
+                if (!empty($config['yape_auto_ia_enabled'])) {
+                    try {
+                        $proofQuery = $db->prepare('SELECT imagen, imagen_tipo, UNIX_TIMESTAMP(creado) AS uploaded_at
+                            FROM comprobantes_yape WHERE id=? AND dni=? AND estado=\'pendiente\'');
+                        $proofQuery->execute([$proofId, $dni]);
+                        $proof = $proofQuery->fetch(PDO::FETCH_ASSOC);
+                        if ($proof) {
+                            $analysis = analyzeYapeVoucher($config, $proof);
+                            $recipientPrefix = (string) ($config['yape_recipient_prefix'] ?? 'Diego San');
+                            if (yapeImageMatches($analysis, $cents, (int) $proof['uploaded_at'], $recipientPrefix)) {
+                                registerYapePayment($db, $config, $proofId, $cents, $analysis['date'],
+                                    $analysis['receipt'], $analysis['sender'] ?? '', true);
+                                $registeredAutomatically = true;
+                            }
+                        }
+                    } catch (Throwable $error) {
+                        error_log('Yape auto: '.get_class($error));
+                    }
+                }
+                header('Location: cliente.php?enviado='.($registeredAutomatically ? 'auto' : '1'), true, 303);
                 exit;
             }
         }
@@ -271,7 +293,8 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <h1>Hola, <?= $escape($friend['person']) ?></h1>
   <p>Revisa tus cuotas y envía tus comprobantes de pago.</p>
 </div>
-<?php if (isset($_GET['enviado'])): ?><p class="alert alert-success" role="status">Recibimos tu captura. Está pendiente de revisión.</p><?php endif; ?>
+<?php if (($_GET['enviado'] ?? '') === 'auto'): ?><p class="alert alert-success" role="status">Tu captura pasó la revisión automática y registramos el abono. Revisa el saldo actualizado.</p>
+<?php elseif (isset($_GET['enviado'])): ?><p class="alert alert-success" role="status">Recibimos tu captura. Está pendiente de revisión.</p><?php endif; ?>
 <?php if ($message): ?><p class="alert alert-error" role="alert"><?= $escape($message) ?></p><?php endif; ?>
 <div class="stats" aria-label="Resumen de tus préstamos">
   <div class="stat"><span class="stat-label">Deuda pendiente</span><strong><?= $money((int) $totalBalance) ?></strong></div>
@@ -304,7 +327,7 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
 <section class="panel" aria-labelledby="upload-title">
   <p class="eyebrow">Pagos</p>
   <h2 id="upload-title">Enviar comprobante de Yape</h2>
-  <p class="section-subtitle">Tu pago se revisará antes de registrar el abono.</p>
+  <p class="section-subtitle">La captura se revisará al enviarla. Si falta algún dato, quedará pendiente de revisión.</p>
   <form method="post" enctype="multipart/form-data">
     <input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>">
     <div class="fields">
@@ -330,8 +353,8 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <?php if (!$proofs): ?><p class="empty">Aún no enviaste comprobantes.</p><?php endif; ?>
   <ul class="proof-list">
     <?php foreach ($proofs as $proof): ?>
-    <?php $status = (string) $proof['estado']; $statusClass = $status === 'verificado' ? 'badge-approved' : ($status === 'rechazado' ? 'badge-rejected' : 'badge-pending'); ?>
-    <li><div><strong><?= $money((int) $proof['monto_centimos']) ?></strong><small><?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></small></div><span class="badge <?= $statusClass ?>"><?= $escape(ucfirst($status)) ?></span></li>
+    <?php $status = (string) $proof['estado']; $statusClass = in_array($status, ['verificado','auto_ia'], true) ? 'badge-approved' : ($status === 'rechazado' ? 'badge-rejected' : 'badge-pending'); ?>
+    <li><div><strong><?= $money((int) $proof['monto_centimos']) ?></strong><small><?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></small></div><span class="badge <?= $statusClass ?>"><?= $escape($status === 'auto_ia' ? 'Registrado por IA' : ucfirst($status)) ?></span></li>
     <?php endforeach; ?>
   </ul>
 </section>

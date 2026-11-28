@@ -502,13 +502,13 @@ export default function App() {
       {route==='calendario'&&<section><h2>Calendario de cuotas</h2><label>Mostrar<select value={scheduleFilter} onChange={event=>setScheduleFilter(event.target.value)}><option value="today">Vencen hoy</option><option value="pending">Pendientes</option><option value="all">Todas</option></select></label>
         <Table headers={['Vencimiento','Cliente','Préstamo','Cuota','Pendiente','Estado','WhatsApp']} rows={schedule.filter(item=>scheduleFilter==='all'||(item.left>0&&(scheduleFilter==='today'?item.date===current:item.date>current))).map(item=>[dateFormat(item.date),item.loan.person,item.reference,money(item.amount),money(item.left),!item.left?'Pagada':item.date<current?'Vencida':item.date===current?'Vence hoy':'Pendiente',<WhatsAppButton key={`${item.loan.id}-${item.index}`} item={item} data={data}/>])} emptyText="No hay cuotas para mostrar."/>
       </section>}
-      {route==='comprobantes'&&<section><h2>Capturas de Yape</h2><p>La IA lee los datos del voucher. Confirma el ingreso en Movimientos de Yape antes de registrar el abono.</p>
+      {route==='comprobantes'&&<section><h2>Capturas de Yape</h2><p>Los comprobantes pendientes requieren tu revisión. Los marcados «Registrado por IA» generaron un abono a partir de la imagen; comprueba también que el dinero aparezca en tus movimientos de Yape.</p>
         <Table headers={['Fecha','Cliente','Préstamo','Monto declarado','Estado','Captura','Acciones']}
           rows={proofs.map(proof=>{
             const friend=friends.find(item=>item.dni===proof.dni);
             const loan=loans.find(item=>item.id===proof.prestamo_id);
             return [proof.creado,friend?.person??proof.dni,loan?loanLabel(loan,loans.indexOf(loan)):proof.prestamo_id,
-              money(Number(proof.monto_centimos)),proof.estado,
+              money(Number(proof.monto_centimos)),proof.estado==='auto_ia'?'Registrado por IA':proof.estado,
               <a key={proof.id} href={`clientes-admin.php?action=image&id=${encodeURIComponent(proof.id)}`} target="_blank" rel="noopener noreferrer">Ver captura</a>,
               proof.estado==='pendiente'?<div className="buttons" key={proof.id}><button disabled={analyzingProofId===Number(proof.id)||saving} onClick={()=>analyzeProof(proof)}>{analyzingProofId===Number(proof.id)?'Analizando…':'Analizar voucher'}</button><button className="secondary" disabled={saving} onClick={()=>openProofConfirm(proof)}>Registrar manualmente</button><button className="danger-soft" disabled={saving} onClick={()=>reviewProof(proof,'rechazado')}>Rechazar</button></div>:'—'];
           })} emptyText="Todavía no hay capturas recibidas."/>

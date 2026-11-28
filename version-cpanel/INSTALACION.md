@@ -23,9 +23,9 @@ Esta opción depende de que tu proveedor tenga habilitada la función Git Versio
 
 1. En `PaginaPrestamos/react-app`, ejecuta `npm.cmd run build`. Esto genera `../version-cpanel/react-dist/manifest.json` y los archivos de `react-dist/assets/`. La compilación elimina el HTML de Vite para que la entrada pública siga siendo `index.php`.
 2. En cPanel, comprueba que el subdominio `prestamos.dadtvplay.com` tiene raíz propia en `public_html/prestamos` y HTTPS activo.
-3. En esa raíz, reemplaza `index.php` y sube `cliente.php`, `clientes-admin.php` y la carpeta **`react-dist` completa**. La estructura debe ser:
+3. En esa raíz, reemplaza `index.php` y sube `cliente.php`, `clientes-admin.php`, `prestamos-yape-service.php` y la carpeta **`react-dist` completa**. La estructura debe ser:
 
-   También puedes subir `../prestamos-react-cpanel.zip` a esa raíz y extraerlo allí; contiene exactamente esos archivos.
+   Si usas un ZIP para esta versión, comprueba que incluya también `prestamos-yape-service.php` antes de extraerlo.
 
    ```text
    /home/usuario/
@@ -34,6 +34,7 @@ Esta opción depende de que tu proveedor tenga habilitada la función Git Versio
        ├── index.php
        ├── cliente.php
        ├── clientes-admin.php
+       ├── prestamos-yape-service.php
        └── react-dist/
            ├── manifest.json
            └── assets/
@@ -68,6 +69,16 @@ En el archivo privado `/home/USUARIO/prestamos-config.php`, añade `'openai_api_
 La IA extrae monto, remitente, destinatario, fecha, hora y código visibles. En **Comprobantes**, revisa esos datos junto a la imagen. Confirma el ingreso en los Movimientos de tu propia cuenta Yape, corrige el monto o la fecha si hace falta y pulsa **Confirmar ingreso y registrar abono**. El sistema registra el abono y marca la captura como verificada en una sola operación; impide usar dos veces el mismo comprobante y avisa si el número de operación ya aparece en otro abono.
 
 La captura y la lectura de IA no comprueban que el dinero llegó. Si no configuras la API, puedes usar **Registrar manualmente** tras verificar el movimiento en Yape.
+
+### Registro automático basado en la captura
+
+Para activarlo, añade `'yape_auto_ia_enabled'=>true` y `'yape_recipient_prefix'=>'Diego San'` al archivo privado `prestamos-config.php`. Publica también `prestamos-yape-service.php` junto a `cliente.php`; el despliegue con `.cpanel.yml` ya lo incluye. No hay cambios de base de datos ni del cron.
+
+Cada captura enviada mientras esté activo genera una solicitud de análisis a OpenAI y puede tener un costo. El cliente puede esperar hasta un minuto para recibir el resultado.
+
+Al subir una captura, la IA debe leer que parece un comprobante de Yape, un receptor cuyo nombre empiece por «Diego San», una fecha y hora de pago en Lima dentro de los diez minutos anteriores a la subida, un monto idéntico al declarado y un número de operación de al menos seis caracteres. El servidor comprueba que ese número no esté registrado, que el préstamo pertenezca al cliente y que el abono no supere el saldo. Solo entonces registra el pago, actualiza la caja mediante el abono y marca el comprobante «Registrado por IA». Si falta algún dato o la lectura falla, el comprobante queda pendiente para revisión manual.
+
+**La coincidencia en una captura no verifica que el dinero haya llegado a Yape.** Yape recomienda comprobar el ingreso en los movimientos del receptor. Esta opción registra abonos a partir de imágenes que podrían ser falsas; actívala únicamente si aceptas ese riesgo y revisa después los movimientos de tu cuenta. Para detener el registro automático, cambia `yape_auto_ia_enabled` a `false`.
 
 No publiques un respaldo JSON de clientes ni guardes las contraseñas de acceso en el repositorio. Para iniciar sesión se usa un hash en `cliente_accesos`; para mostrarlas al administrador se guarda una copia cifrada en la ficha del cliente dentro de `registro`. Los respaldos JSON incluyen esa copia cifrada y deben mantenerse privados. El cifrado depende de la contraseña de MySQL del archivo privado `prestamos-config.php`; si se cambia, las claves anteriores dejarán de poder mostrarse, aunque los clientes podrán seguir ingresando con su hash. La página local de Vite no tiene acceso al portal PHP.
 
