@@ -105,6 +105,16 @@
 .password-control input{min-width:0;margin:0}
 .password-control button{flex:none}
 .client-password-cell{font-weight:700;overflow-wrap:anywhere}
+.scroll-table.clients-table{max-width:100%;overflow-x:scroll;overflow-y:hidden}
+.clients-table table{display:table;width:max-content;min-width:100%}
+.clients-table thead{display:table-header-group}
+.clients-table tbody{display:table-row-group}
+.clients-table tr{display:table-row;width:auto;margin:0;padding:0;border:0;background:transparent}
+.clients-table th,.clients-table td{display:table-cell;width:auto;white-space:nowrap;overflow-wrap:normal;padding:10px 12px;border-bottom:1px solid #dce7e8}
+.clients-table td::before{display:none}
+.clients-table .buttons{flex-wrap:nowrap}
+.clients-table button{white-space:nowrap}
+.clients-table .client-password-cell{white-space:nowrap;overflow-wrap:normal}
 .credential-modal input{font-weight:700}
 .voucher-modal{width:min(980px,100%)}
 .voucher-grid{display:grid;grid-template-columns:minmax(0,.9fr) minmax(0,1.1fr);gap:20px}
