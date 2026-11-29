@@ -5,6 +5,7 @@ deployment:
     - /bin/mkdir -p $DEPLOYPATH/react-dist/assets
     - /bin/cp version-cpanel/index.php $DEPLOYPATH/index.php
     - /bin/cp version-cpanel/cliente.php $DEPLOYPATH/cliente.php
+    - /bin/cp version-cpanel/cliente-upload.js $DEPLOYPATH/cliente-upload.js
     - /bin/cp version-cpanel/clientes-admin.php $DEPLOYPATH/clientes-admin.php
     - /bin/cp version-cpanel/prestamos-yape-service.php $DEPLOYPATH/prestamos-yape-service.php
     - /bin/cp version-cpanel/react-dist/manifest.json $DEPLOYPATH/react-dist/manifest.json

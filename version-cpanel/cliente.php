@@ -113,6 +113,7 @@ try {
                         $message = 'Este comprobante ya fue enviado. Revisa su estado antes de volver a subirlo.';
                     } else {
                         $analysis = null;
+                        $automaticReviewFailed = false;
                         $uploadedAt = time();
                         if (!empty($config['yape_auto_ia_enabled'])) {
                             try {
@@ -134,7 +135,8 @@ try {
                                 }
                             } catch (Throwable $error) {
                                 error_log('Yape auto: '.get_class($error));
-                                $message = 'No se pudo revisar la captura con IA. Inténtalo más tarde.';
+                                $analysis = null;
+                                $automaticReviewFailed = true;
                             }
                         }
                         $voucherFingerprint = $analysis ? yapeVoucherFingerprint($analysis) : null;
@@ -175,9 +177,10 @@ try {
                                     $registeredAutomatically = true;
                                 } catch (Throwable $error) {
                                     error_log('Yape auto: '.get_class($error));
+                                    $automaticReviewFailed = true;
                                 }
                             }
-                            header('Location: cliente.php?enviado='.($registeredAutomatically ? 'auto' : '1'), true, 303);
+                            header('Location: cliente.php?enviado='.($registeredAutomatically ? 'auto' : ($automaticReviewFailed ? 'revision' : '1')), true, 303);
                             exit;
                         }
                     }
@@ -346,6 +349,7 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <p>Revisa tus cuotas y envía tus comprobantes de pago.</p>
 </div>
 <?php if (($_GET['enviado'] ?? '') === 'auto'): ?><p class="alert alert-success" role="status">Tu captura pasó la revisión automática y registramos el abono. Revisa el saldo actualizado.</p>
+<?php elseif (($_GET['enviado'] ?? '') === 'revision'): ?><p class="alert alert-success" role="status">Recibimos tu captura. La revisión automática no terminó; la revisaremos manualmente.</p>
 <?php elseif (isset($_GET['enviado'])): ?><p class="alert alert-success" role="status">Recibimos tu captura. Está pendiente de revisión.</p><?php endif; ?>
 <?php if ($message): ?><p class="alert alert-error" role="alert"><?= $escape($message) ?></p><?php endif; ?>
 <div class="stats" aria-label="Resumen de tus préstamos">
@@ -379,9 +383,10 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
 <section class="panel" aria-labelledby="upload-title">
   <p class="eyebrow">Pagos</p>
   <h2 id="upload-title">Enviar comprobante de Yape</h2>
-  <p class="section-subtitle">Envía una captura con fecha y hora visibles dentro de los 10 minutos posteriores al yapeo.</p>
-  <form method="post" enctype="multipart/form-data">
+  <p class="section-subtitle">Indica el préstamo y el monto. Al adjuntar la captura, se analizará y enviará automáticamente.</p>
+  <form method="post" enctype="multipart/form-data" data-yape-upload>
     <input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>">
+    <input type="hidden" name="upload" value="1">
     <div class="fields">
       <label>Préstamo
         <select name="prestamo" required>
@@ -396,7 +401,8 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
       <input name="captura" type="file" accept="image/jpeg,image/png,image/webp" required>
       <span class="hint">JPG, PNG o WebP · máximo 4 MB</span>
     </label>
-    <button class="primary" name="upload" value="1" <?= !$loans ? 'disabled' : '' ?>>Enviar comprobante</button>
+    <p class="hint" data-yape-status role="status" aria-live="polite">La captura debe mostrar fecha y hora del yapeo y enviarse dentro de los 10 minutos.</p>
+    <button class="primary" type="submit" <?= !$loans ? 'disabled' : '' ?>>Enviar comprobante</button>
   </form>
 </section>
 <section class="panel" aria-labelledby="proofs-title">
@@ -412,4 +418,4 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
 </section>
 <?php endif; ?>
 <footer>Tus datos y comprobantes son privados.</footer>
-</main></body></html>
+</main><script src="cliente-upload.js" defer></script></body></html>

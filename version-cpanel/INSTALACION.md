@@ -23,7 +23,7 @@ Esta opción depende de que tu proveedor tenga habilitada la función Git Versio
 
 1. En `PaginaPrestamos/react-app`, ejecuta `npm.cmd run build`. Esto genera `../version-cpanel/react-dist/manifest.json` y los archivos de `react-dist/assets/`. La compilación elimina el HTML de Vite para que la entrada pública siga siendo `index.php`.
 2. En cPanel, comprueba que el subdominio `prestamos.dadtvplay.com` tiene raíz propia en `public_html/prestamos` y HTTPS activo.
-3. En esa raíz, reemplaza `index.php` y sube `cliente.php`, `clientes-admin.php`, `prestamos-yape-service.php` y la carpeta **`react-dist` completa**. La estructura debe ser:
+3. En esa raíz, reemplaza `index.php` y sube `cliente.php`, `cliente-upload.js`, `clientes-admin.php`, `prestamos-yape-service.php` y la carpeta **`react-dist` completa**. La estructura debe ser:
 
    Si usas un ZIP para esta versión, comprueba que incluya también `prestamos-yape-service.php` antes de extraerlo.
 
@@ -33,6 +33,7 @@ Esta opción depende de que tu proveedor tenga habilitada la función Git Versio
    └── public_html/prestamos/
        ├── index.php
        ├── cliente.php
+       ├── cliente-upload.js
        ├── clientes-admin.php
        ├── prestamos-yape-service.php
        └── react-dist/
@@ -46,12 +47,12 @@ Esta opción depende de que tu proveedor tenga habilitada la función Git Versio
 5. Si todavía no existe la tabla, importa `base.sql` en la base mediante phpMyAdmin. El usuario MySQL necesita `SELECT`, `UPDATE` e `INSERT` para el funcionamiento normal con avisos automáticos.
 6. Abre `https://prestamos.dadtvplay.com/`, inicia sesión y recarga con Ctrl + F5. Los registros que ya están en MySQL se muestran sin volver a importar el respaldo.
 
-Al actualizar la interfaz, repite la compilación y reemplaza `index.php`, `cliente.php`, `clientes-admin.php` y `react-dist`. No importes de nuevo un respaldo a menos que quieras reemplazar el registro compartido. El código fuente `react-app`, `node_modules` y el JSON de respaldo no se suben a la carpeta pública.
+Al actualizar la interfaz, repite la compilación y reemplaza `index.php`, `cliente.php`, `cliente-upload.js`, `clientes-admin.php` y `react-dist`. No importes de nuevo un respaldo a menos que quieras reemplazar el registro compartido. El código fuente `react-app`, `node_modules` y el JSON de respaldo no se suben a la carpeta pública.
 
 ## Portal de clientes y capturas de Yape
 
 1. Si las tablas del portal aún no existen, importa `base.sql` en phpMyAdmin. Si ya existen, **no hay que cambiar la estructura de la base de datos**. El usuario de MySQL necesita `SELECT`, `INSERT`, `UPDATE` y `DELETE` sobre `cliente_accesos`, y `SELECT`, `INSERT` y `UPDATE` sobre `comprobantes_yape`. Comprueba que PHP tiene la extensión `fileinfo` y que los límites de subida permiten archivos de hasta 4 MB.
-2. Sube `cliente.php` y `clientes-admin.php` junto a `index.php` en la raíz del subdominio. La carpeta `react-dist` debe contener la compilación nueva. Los comprobantes se almacenan en MySQL, no en una carpeta pública.
+2. Sube `cliente.php`, `cliente-upload.js` y `clientes-admin.php` junto a `index.php` en la raíz del subdominio. La carpeta `react-dist` debe contener la compilación nueva. Los comprobantes se almacenan en MySQL, no en una carpeta pública.
 3. En **Clientes → Nuevo cliente**, escribe un DNI distinto de ocho dígitos y una contraseña de al menos ocho caracteres en la sección de acceso, debajo de los datos de contacto. Al guardar, la clave aparece en la tabla, en la ficha al editar y en una ventana para copiarla. Para cambiarla, escribe otra en el formulario. Los accesos anteriores solo guardaban un hash y mostrarán «Clave anterior» hasta que les asignes una contraseña nueva.
 4. El cliente entra a `https://prestamos.dadtvplay.com/cliente.php` con su DNI y su clave. Puede ver únicamente los préstamos vinculados a su ficha y enviar una captura JPG, PNG o WebP de hasta 4 MB, indicando el préstamo y el monto enviado.
 5. En **Comprobantes**, revisa la captura y confirma el ingreso en Yape. Puedes analizarla con IA o registrar el pago manualmente desde la misma pantalla; ambos caminos muestran una confirmación antes de crear el abono.
@@ -72,11 +73,11 @@ La captura y la lectura de IA no comprueban que el dinero llegó. Si no configur
 
 ### Registro automático basado en la captura
 
-Para activarlo, añade `'yape_auto_ia_enabled'=>true` y `'yape_recipient_prefix'=>'Diego San'` al archivo privado `prestamos-config.php`. Publica también `prestamos-yape-service.php` junto a `cliente.php`; el despliegue con `.cpanel.yml` ya lo incluye. No hay cambios de base de datos ni del cron.
+Para activarlo, añade `'yape_auto_ia_enabled'=>true` y `'yape_recipient_prefix'=>'Diego San'` al archivo privado `prestamos-config.php`. Publica también `prestamos-yape-service.php` y `cliente-upload.js` junto a `cliente.php`; el despliegue con `.cpanel.yml` ya los incluye. No hay cambios de base de datos ni del cron.
 
-Cada captura enviada mientras esté activo genera una solicitud de análisis a OpenAI y puede tener un costo. El cliente puede esperar hasta un minuto para recibir el resultado.
+Al seleccionar una captura, el formulario se envía automáticamente si el préstamo y el monto están completos. Cada captura enviada mientras esté activo genera una solicitud de análisis a OpenAI y puede tener un costo. El cliente puede esperar hasta un minuto para recibir el resultado.
 
-Antes de guardar una captura, el servidor compara su hash con los archivos ya enviados y rechaza una imagen idéntica, incluso si la anterior quedó pendiente. Cuando la revisión automática está activa, la IA debe leer fecha, hora y monto del pago. Si faltan, la hora está en el futuro o pasaron más de diez minutos antes del envío, la captura se rechaza sin guardarse. También se rechaza si el monto leído no coincide con el declarado por el cliente. Si la API de IA falla, tampoco se guarda y el cliente puede intentarlo más tarde.
+Antes de guardar una captura, el servidor compara su hash con los archivos ya enviados y rechaza una imagen idéntica, incluso si la anterior quedó pendiente. Cuando la revisión automática está activa, la IA debe leer fecha, hora y monto del pago. Si faltan, la hora está en el futuro o pasaron más de diez minutos antes del envío, la captura se rechaza sin guardarse. También se rechaza si el monto leído no coincide con el declarado por el cliente. Si la API de IA falla, la captura queda pendiente para revisión manual en Comprobantes.
 
 Para registrar el abono automáticamente, la IA además debe leer que parece un comprobante de Yape, un receptor cuyo nombre empiece por «Diego San», un monto idéntico al declarado y un código de seguridad de tres dígitos o un número de operación de al menos seis caracteres. El servidor compara los datos extraídos con los abonos ya registrados para evitar duplicados, comprueba que el préstamo pertenezca al cliente y que el abono no supere el saldo. Solo entonces registra el pago, actualiza la caja mediante el abono y marca el comprobante «Registrado por IA». Si los otros datos no coinciden, el comprobante queda pendiente para revisión manual.
 
