@@ -101,6 +101,7 @@ try {
             claimed_at=NOW() WHERE id=?")->execute([$job['id']]);
         $db->commit();
 
+        $mediaUrl = null;
         if ($job['kind'] === 'access') {
             $dni = str_starts_with($job['loan_id'], 'client:') ? substr($job['loan_id'], 7) : '';
             $friend = null;
@@ -152,6 +153,44 @@ try {
                     .'Registramos tu préstamo de '.money($principal).' con '.(int) $loan->count
                     .' cuota(s) de '.money((int) $loan->amount).".\n"
                     .'La primera vence el '.date('d/m/Y', strtotime((string) $loan->first)).'. Gracias.';
+                $voucherQuery = $db->prepare('SELECT imagen, imagen_tipo FROM comprobantes_desembolso WHERE prestamo_id=?');
+                $voucherQuery->execute([$loan->id]);
+                $voucher = $voucherQuery->fetch(PDO::FETCH_ASSOC);
+                if ($voucher) {
+                    if (!in_array($voucher['imagen_tipo'], ['image/jpeg','image/png'], true)
+                        || !is_string($voucher['imagen']) || strlen($voucher['imagen']) > 4000000) {
+                        finish($db, (int) $job['id'], 'failed', $phone, $message, 'Imagen de desembolso inválida');
+                        exit(1);
+                    }
+                    $upload = curl_init('https://wasenderapi.com/api/upload');
+                    curl_setopt_array($upload, [CURLOPT_POST=>true, CURLOPT_RETURNTRANSFER=>true,
+                        CURLOPT_HTTPHEADER=>['Authorization: Bearer '.$apiKey,
+                            'Content-Type: '.$voucher['imagen_tipo']],
+                        CURLOPT_POSTFIELDS=>$voucher['imagen'], CURLOPT_CONNECTTIMEOUT=>5, CURLOPT_TIMEOUT=>30]);
+                    $uploaded = curl_exec($upload);
+                    $uploadHttp = (int) curl_getinfo($upload, CURLINFO_RESPONSE_CODE);
+                    curl_close($upload);
+                    $uploadResult = is_string($uploaded) ? json_decode($uploaded, true) : null;
+                    $candidateUrl = $uploadResult['publicUrl'] ?? null;
+                    $host = is_string($candidateUrl) ? parse_url($candidateUrl, PHP_URL_HOST) : null;
+                    if ($uploadHttp < 200 || $uploadHttp >= 300 || ($uploadResult['success'] ?? false) !== true
+                        || !is_string($candidateUrl) || !is_string($host)
+                        || !str_starts_with($candidateUrl, 'https://')
+                        || ($host !== 'wasenderapi.com' && !str_ends_with($host, '.wasenderapi.com'))) {
+                        if (($uploadHttp === 0 || $uploadHttp === 429 || $uploadHttp >= 500)
+                            && (int) $job['attempts'] < 2) {
+                            $db->prepare("UPDATE whatsapp_outbox SET status='pending', claimed_at=NULL,
+                                next_attempt_at=DATE_ADD(NOW(), INTERVAL 60 SECOND),
+                                last_error=? WHERE id=?")
+                                ->execute(['Error temporal al subir el comprobante (HTTP '.$uploadHttp.')', $job['id']]);
+                            exit(0);
+                        }
+                        finish($db, (int) $job['id'], 'failed', $phone, $message,
+                            'No se pudo subir el comprobante (HTTP '.$uploadHttp.')');
+                        exit(1);
+                    }
+                    $mediaUrl = $candidateUrl;
+                }
             } elseif ($job['kind'] === 'due') {
                 if ($hour < 9 || $hour >= 20) {
                     finish($db, (int) $job['id'], 'skipped', null, null, 'Fuera del horario de recordatorios');
@@ -195,11 +234,13 @@ try {
             }
         }
 
+        $payload = ['to'=>$phone, 'text'=>$message];
+        if ($mediaUrl !== null) $payload['imageUrl'] = $mediaUrl;
         $handle = curl_init('https://www.wasenderapi.com/api/send-message');
         curl_setopt_array($handle, [
             CURLOPT_POST=>true,
             CURLOPT_HTTPHEADER=>['Authorization: Bearer '.$apiKey, 'Content-Type: application/json'],
-            CURLOPT_POSTFIELDS=>json_encode(['to'=>$phone, 'text'=>$message], JSON_THROW_ON_ERROR),
+            CURLOPT_POSTFIELDS=>json_encode($payload, JSON_THROW_ON_ERROR),
             CURLOPT_RETURNTRANSFER=>true,
             CURLOPT_CONNECTTIMEOUT=>5,
             CURLOPT_TIMEOUT=>20,

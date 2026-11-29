@@ -133,6 +133,10 @@ export default function App() {
   const [managedClient,setManagedClient] = useState(null);
   const [loanForm,setLoanForm] = useState(initialLoan);
   const [editingLoan,setEditingLoan] = useState(null);
+  const [loanVoucher,setLoanVoucher] = useState(null);
+  const [loanVoucherError,setLoanVoucherError] = useState('');
+  const [analyzingLoanVoucher,setAnalyzingLoanVoucher] = useState(false);
+  const loanVoucherInput = useRef(null);
   const [paymentForm,setPaymentForm] = useState(initialPayment);
   const [paymentText,setPaymentText] = useState('');
   const [editingPayment,setEditingPayment] = useState(null);
@@ -202,6 +206,7 @@ export default function App() {
       date:analysis?.date??today(),
       receipt:analysis?.receipt??'',
       sender:analysis?.sender??'',
+      method:analysis?.is_plin?'plin':'yape',
       checked:false,
     });
   }
@@ -219,7 +224,7 @@ export default function App() {
     finally { setAnalyzingProofId(null); }
   }
   async function confirmProofPayment() {
-    if (!proofConfirm?.checked) return flash('Confirma primero que el dinero aparece en tus movimientos de Yape.');
+    if (!proofConfirm?.checked) return flash('Confirma primero que el dinero aparece en tus movimientos de la cuenta receptora.');
     const amount=cents(proofConfirm.amount);
     if (!Number.isSafeInteger(amount)||amount<1) return flash('Escribe un monto válido.');
     if (!validDate(proofConfirm.date)||proofConfirm.date>today()) return flash('Revisa la fecha del pago.');
@@ -229,7 +234,7 @@ export default function App() {
       const response=await fetch('clientes-admin.php?action=confirm-payment',{
         method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':server.token},
         body:JSON.stringify({id:proofConfirm.id,monto_centimos:amount,fecha:proofConfirm.date,
-          recibo:proofConfirm.receipt.trim(),remitente:proofConfirm.sender.trim()})
+          recibo:proofConfirm.receipt.trim(),remitente:proofConfirm.sender.trim(),medio:proofConfirm.method})
       });
       const result=await response.json();
       if (!response.ok) throw new Error(result.error||'No se pudo registrar el abono.');
@@ -242,15 +247,15 @@ export default function App() {
     } catch (error) { flash(error.message); }
     finally { busy.current=false; setSaving(false); }
   }
-  async function commit(next, message, restore=false, clientAccess=null) {
+  async function commit(next, message, restore=false, clientAccess=null, disbursementVoucher=null) {
     if ((!data && !restore) || busy.current) { flash('Hay un guardado en curso o el registro no está disponible.'); return false; }
     if (!valid(next)) { flash('El registro contiene datos inválidos.'); return false; }
     busy.current = true; setSaving(true);
     let savedAccessNotice = null;
     try {
       if (server) {
-        const response = await fetch('?api=1', {method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':server.token},body:JSON.stringify({revision:revision.current,data:next,restore,...(clientAccess?{client_access:clientAccess}:{})})});
-        if (response.status === 409) { flash('Hubo cambios en otro dispositivo. Recarga y vuelve a introducir el movimiento.'); return false; }
+        const response = await fetch('?api=1', {method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':server.token},body:JSON.stringify({revision:revision.current,data:next,restore,...(clientAccess?{client_access:clientAccess}:{}),...(disbursementVoucher?{disbursement_voucher:disbursementVoucher}:{})})});
+        if (response.status === 409) { const detail=await response.json().catch(()=>null);flash(detail?.error||'Hubo cambios en otro dispositivo. Recarga y vuelve a introducir el movimiento.'); return false; }
         if (response.status === 401) { flash('La sesión terminó. Recarga para volver a ingresar.'); return false; }
         if (!response.ok) {
           const detail=await response.json().catch(()=>null);
@@ -296,6 +301,7 @@ export default function App() {
     .filter(option => remaining(option.loan)>0 || editingPayment?.loan.id===option.loan.id);
 
   function changeLoan(field,value) {
+    if (field==='principal' && loanVoucher) {setLoanVoucher(null);setLoanVoucherError('El monto cambió. Adjunta nuevamente el comprobante.');}
     setLoanForm(previous => {
       const next = {...previous,[field]:value};
       if (!editingLoan && field==='frequency' && next.type==='new') next.count=String({week:4,fortnight:2,month:1}[value]);
@@ -307,11 +313,32 @@ export default function App() {
       return next;
     });
   }
-  function resetLoan() { setEditingLoan(null); setLoanForm(initialLoan()); }
+  function resetLoan() { setEditingLoan(null); setLoanForm(initialLoan());setLoanVoucher(null);setLoanVoucherError(''); }
   function openLoan(loan) {
+    setLoanVoucher(null);setLoanVoucherError('');
     setEditingLoan(loan);
     setLoanForm({person:loan.person,type:loan.type,principal:String((loan.type==='new'?loan.principal:loan.originalPrincipal??0)/100),issued:loan.issued??'',frequency:loan.frequency,count:String(loan.count),amount:String(loan.amount/100),first:loan.first});
     setManagedClient(null); location.hash='nuevo';
+  }
+  async function analyzeDisbursementVoucher(event) {
+    const file=event.target.files?.[0];
+    event.target.value='';
+    if (!file) return;
+    const amount=cents(loanForm.principal);
+    if (!server) return flash('Adjunta el comprobante desde la versión web del sistema.');
+    if (!Number.isSafeInteger(amount)||amount<1) return flash('Escribe primero el monto prestado.');
+    if (!['image/jpeg','image/png'].includes(file.type)||file.size<1||file.size>4000000) return flash('Adjunta una imagen JPG o PNG de hasta 4 MB.');
+    setLoanVoucher(null);setLoanVoucherError('');setAnalyzingLoanVoucher(true);
+    try {
+      const body=new FormData();body.append('monto_centimos',String(amount));body.append('captura',file);
+      const response=await fetch('clientes-admin.php?action=analyze-disbursement',{
+        method:'POST',headers:{'X-CSRF-Token':server.token},body,
+      });
+      const result=await response.json();
+      if (!response.ok) throw new Error(result.error||'No se pudo analizar el comprobante.');
+      setLoanVoucher({...result,fileName:file.name});
+    } catch (error) {setLoanVoucherError(error.message);flash(error.message);}
+    finally {setAnalyzingLoanVoucher(false);}
   }
   async function saveLoan(event) {
     event.preventDefault();
@@ -322,6 +349,9 @@ export default function App() {
     const principal=type==='old'?amount*count:entered;
     const originalPrincipal=type==='old'&&entered>0?entered:undefined;
     const issued=type==='old'?'':loanForm.issued;
+    if (analyzingLoanVoucher) return flash('Espera a que termine el análisis del comprobante.');
+    if (loanVoucherError) return flash('Vuelve a adjuntar el comprobante o quítalo antes de guardar.');
+    if (loanVoucher && (editing || type!=='new' || loanVoucher.monto_centimos!==entered)) return flash('El comprobante debe coincidir con el monto prestado. Adjunta uno nuevo.');
     if (!friends.some(friend => friend.person===person)) return flash('Selecciona un cliente registrado.');
     if (!Number.isSafeInteger(amount)||amount<1||amount>10000000000) return flash('El monto por cuota debe estar dentro del rango permitido.');
     if (issued && editing?.payments.some(payment => payment.date < issued)) return flash('La fecha de desembolso debe ser igual o anterior a los abonos.');
@@ -334,7 +364,7 @@ export default function App() {
     const rate=type==='new'?(editing?.monthlyRate??data.monthlyRate??0):undefined;
     const item={id:editing?.id??crypto.randomUUID(),person,type,principal,amount,count,first:loanForm.first,frequency:loanForm.frequency,payments:editing?.payments??[],...(issued?{issued}:{}),...(originalPrincipal?{originalPrincipal}:{}),...(rate===undefined?{}:{monthlyRate:rate})};
     const next={...data,loans:editing?loans.map(loan=>loan.id===editing.id?item:loan):[...loans,item]};
-    if (await commit(next,editing?'Préstamo actualizado.':'Préstamo registrado.')) resetLoan();
+    if (await commit(next,editing?'Préstamo actualizado.':'Préstamo registrado.',false,null,loanVoucher?.token??null)) resetLoan();
   }
   async function deleteLoan(loan) {
     if (loan.payments.length || !confirm(`¿Eliminar este préstamo de ${loan.person}?`)) return;
@@ -483,13 +513,14 @@ export default function App() {
       </section>}
       {route==='nuevo'&&<section><h2>{editingLoan?'Editar préstamo':'Registrar préstamo'}</h2><form onSubmit={saveLoan}>
         <label>Persona<select value={loanForm.person} disabled={Boolean(editingLoan)} required onChange={event=>changeLoan('person',event.target.value)}><option value="">Selecciona un cliente</option>{friends.map(friend=><option key={friend.person}>{friend.person}</option>)}</select></label>
-        <label>{loanForm.type==='old'?'Monto prestado originalmente (S/, opcional)':'Monto prestado (S/)'}<input type="number" min=".01" step=".01" max="100000000" required={loanForm.type==='new'} value={loanForm.principal} onChange={event=>changeLoan('principal',event.target.value)}/></label>
+        <label>{loanForm.type==='old'?'Monto prestado originalmente (S/, opcional)':'Monto prestado (S/)'}<input type="number" min=".01" step=".01" max="100000000" required={loanForm.type==='new'} disabled={analyzingLoanVoucher} value={loanForm.principal} onChange={event=>changeLoan('principal',event.target.value)}/></label>
+        {!editingLoan&&loanForm.type==='new'&&<div className="loan-voucher-field"><input ref={loanVoucherInput} type="file" accept="image/jpeg,image/png" hidden onChange={analyzeDisbursementVoucher}/><div className="buttons"><button type="button" className="secondary" disabled={saving||analyzingLoanVoucher||!server} onClick={()=>loanVoucherInput.current?.click()}>Adjuntar comprobante Yape o Plin</button>{(loanVoucher||loanVoucherError)&&<button type="button" className="secondary" disabled={saving} onClick={()=>{setLoanVoucher(null);setLoanVoucherError('');}}>Quitar comprobante</button>}</div>{analyzingLoanVoucher?<p role="status">La IA está comparando el monto del comprobante…</p>:loanVoucher?<p role="status">Comprobante de {loanVoucher.medio==='plin'?'Plin':'Yape'} verificado: {money(loanVoucher.monto_centimos)}. Se adjuntará al aviso si el cliente tiene WhatsApp autorizado.</p>:loanVoucherError?<p role="alert" className="voucher-warning">{loanVoucherError}</p>:null}</div>}
         {loanForm.type==='new'&&<label>Fecha de desembolso<input type="date" min="1900-01-01" max={current} required={!editingLoan||Boolean(editingLoan.issued)} value={loanForm.issued} onChange={event=>changeLoan('issued',event.target.value)}/></label>}
         <label>Frecuencia<select value={loanForm.frequency} onChange={event=>changeLoan('frequency',event.target.value)}><option value="week">Semanal</option><option value="fortnight">Quincenal</option><option value="month">Mensual</option></select></label>
         <label>{loanForm.type==='old'?'Número de cuotas pendientes':({week:'Número de semanas',fortnight:'Número de quincenas',month:'Número de meses'}[loanForm.frequency])}<input type="number" min="1" max="120" required value={loanForm.count} onChange={event=>changeLoan('count',event.target.value)}/></label>
         <label>Monto por cuota (S/)<input type="number" min=".01" step=".01" max="100000000" required value={loanForm.amount} onChange={event=>changeLoan('amount',event.target.value)}/></label>
         <label>Fecha de la primera cuota pendiente<input type="date" min="1900-01-01" max="2200-12-31" required value={loanForm.first} onChange={event=>changeLoan('first',event.target.value)}/></label>
-        <p className="muted">{loanForm.amount&&loanForm.count?`Total de las cuotas: ${money(cents(loanForm.amount)*Number(loanForm.count))}`:''}</p><div className="buttons"><button disabled={saving}>Guardar préstamo</button>{editingLoan&&<button type="button" className="secondary" onClick={resetLoan}>Cancelar edición</button>}</div>
+        <p className="muted">{loanForm.amount&&loanForm.count?`Total de las cuotas: ${money(cents(loanForm.amount)*Number(loanForm.count))}`:''}</p><div className="buttons"><button disabled={saving||analyzingLoanVoucher||Boolean(loanVoucherError)}>Guardar préstamo</button>{editingLoan&&<button type="button" className="secondary" onClick={resetLoan}>Cancelar edición</button>}</div>
       </form></section>}
       {route==='pagos'&&<section><h2>Registrar abono</h2><form onSubmit={savePayment}>
         <label>Préstamo<input list="payable-loans" required disabled={Boolean(editingPayment)} value={paymentText} placeholder="Escribe el nombre o número del préstamo" onChange={event=>{setPaymentText(event.target.value);setPaymentForm(form=>({...form,loanId:payable.find(option=>option.label===event.target.value)?.loan.id??''}));}}/></label><datalist id="payable-loans">{payable.map(option=><option key={option.loan.id} value={option.label}/>)}</datalist>
@@ -497,12 +528,12 @@ export default function App() {
         <label>Fecha de recepción<input type="date" min="1900-01-01" max={current} required value={paymentForm.date} onChange={event=>setPaymentForm(form=>({...form,date:event.target.value}))}/></label>
         <div className="buttons"><button disabled={saving||!payable.length}>{editingPayment?'Guardar cambios':'Guardar abono'}</button>{editingPayment&&<button type="button" className="secondary" onClick={clearPayment}>Cancelar edición</button>}</div></form>
         <p><small>Los abonos se aplican a las cuotas más antiguas primero. Puedes registrar pagos parciales o adelantados.</small></p>
-        <Table headers={['Fecha','Cliente','Préstamo','Abono','Saldo tras el abono','Recibo Yape','Acciones']} rows={payments.map(row=>[dateFormat(row.payment.date),row.loan.person,row.reference,money(row.payment.amount),money(row.balance),row.payment.voucherReference||'—',<div className="buttons" key={row.order}><button onClick={()=>editPayment(row)}>Editar</button><button className="danger-soft" onClick={()=>deletePayment(row)}>Eliminar</button></div>])} emptyText="Todavía no hay abonos registrados."/>
+        <Table headers={['Fecha','Cliente','Préstamo','Abono','Saldo tras el abono','Recibo Yape / Plin','Acciones']} rows={payments.map(row=>[dateFormat(row.payment.date),row.loan.person,row.reference,money(row.payment.amount),money(row.balance),row.payment.voucherReference||'—',<div className="buttons" key={row.order}><button onClick={()=>editPayment(row)}>Editar</button><button className="danger-soft" onClick={()=>deletePayment(row)}>Eliminar</button></div>])} emptyText="Todavía no hay abonos registrados."/>
       </section>}
       {route==='calendario'&&<section><h2>Calendario de cuotas</h2><label>Mostrar<select value={scheduleFilter} onChange={event=>setScheduleFilter(event.target.value)}><option value="today">Vencen hoy</option><option value="pending">Pendientes</option><option value="all">Todas</option></select></label>
         <Table headers={['Vencimiento','Cliente','Préstamo','Cuota','Pendiente','Estado','WhatsApp']} rows={schedule.filter(item=>scheduleFilter==='all'||(item.left>0&&(scheduleFilter==='today'?item.date===current:item.date>current))).map(item=>[dateFormat(item.date),item.loan.person,item.reference,money(item.amount),money(item.left),!item.left?'Pagada':item.date<current?'Vencida':item.date===current?'Vence hoy':'Pendiente',<WhatsAppButton key={`${item.loan.id}-${item.index}`} item={item} data={data}/>])} emptyText="No hay cuotas para mostrar."/>
       </section>}
-      {route==='comprobantes'&&<section><h2>Capturas de Yape</h2><p>Los comprobantes pendientes requieren tu revisión. Los marcados «Registrado por IA» generaron un abono a partir de la imagen; comprueba también que el dinero aparezca en tus movimientos de Yape.</p>
+      {route==='comprobantes'&&<section><h2>Capturas de Yape y Plin</h2><p>Los comprobantes pendientes requieren tu revisión. Los marcados «Registrado por IA» generaron un abono a partir de la imagen; comprueba también que el dinero aparezca en los movimientos de la cuenta receptora.</p>
         <Table headers={['Fecha','Cliente','Préstamo','Monto declarado','Estado','Captura','Acciones']}
           rows={proofs.map(proof=>{
             const friend=friends.find(item=>item.dni===proof.dni);
@@ -525,24 +556,25 @@ export default function App() {
     </main>
     {proofConfirm&&<div className="modal-backdrop" onClick={()=>!saving&&setProofConfirm(null)}>
       <div className="modal wide voucher-modal" role="dialog" aria-modal="true" aria-labelledby="voucher-title" onClick={event=>event.stopPropagation()}>
-        <div className="section-head"><h2 id="voucher-title">Revisar pago de Yape</h2><button type="button" className="secondary" disabled={saving} onClick={()=>setProofConfirm(null)}>Cerrar</button></div>
+        <div className="section-head"><h2 id="voucher-title">Revisar pago de Yape o Plin</h2><button type="button" className="secondary" disabled={saving} onClick={()=>setProofConfirm(null)}>Cerrar</button></div>
         <p>Cliente: <strong>{proofClient?.person??proofConfirm.proof.dni}</strong> · Monto declarado: <strong>{money(Number(proofConfirm.proof.monto_centimos))}</strong></p>
         <div className="voucher-grid">
           <div><img className="voucher-image" src={'clientes-admin.php?action=image&id='+encodeURIComponent(proofConfirm.id)} alt="Captura enviada por el cliente"/></div>
           <div>
             {proofConfirm.analysis&&<div className="voucher-analysis">
               <strong>Lectura de la IA</strong>
-              <p>{proofConfirm.analysis.is_yape?'Parece una constancia de Yape.':'La imagen no se reconoce claramente como constancia de Yape.'}</p>
+              <p>{proofConfirm.analysis.is_plin?'Parece una constancia de Plin.':proofConfirm.analysis.is_yape?'Parece una constancia de Yape.':'No se identificó con claridad si la captura es de Yape o Plin.'}</p>
               <dl><dt>Monto</dt><dd>{proofConfirm.analysis.amount??'No legible'}</dd><dt>Enviado por</dt><dd>{proofConfirm.analysis.sender??'No legible'}</dd><dt>Recibido por</dt><dd>{proofConfirm.analysis.recipient??'No legible'}</dd><dt>Fecha y hora</dt><dd>{[proofConfirm.analysis.date,proofConfirm.analysis.time].filter(Boolean).join(' · ')||'No legible'}</dd><dt>Código o recibo</dt><dd>{proofConfirm.analysis.receipt??'No legible'}</dd></dl>
               {proofConfirm.analysis.amount&&cents(proofConfirm.analysis.amount)!==Number(proofConfirm.proof.monto_centimos)&&<p className="voucher-warning">El monto leído no coincide con el declarado por el cliente.</p>}
               {proofConfirm.analysis.sender&&proofClient?.person&&normalize(proofClient.person.split(' ')[0]).length>=3&&!normalize(proofConfirm.analysis.sender).includes(normalize(proofClient.person.split(' ')[0]))&&<p className="voucher-warning">El nombre leído no coincide con el cliente. Confirma si pagó otra persona.</p>}
-              {!proofConfirm.analysis.receipt&&<p className="voucher-warning">No se leyó un código de operación. Revísalo en Yape antes de confirmar.</p>}
+              {!proofConfirm.analysis.receipt&&<p className="voucher-warning">No se leyó un código de operación. Revísalo en la cuenta receptora antes de confirmar.</p>}
             </div>}
-            <label>Monto que ingresó a Yape (S/)<input type="number" min=".01" max="100000000" step=".01" value={proofConfirm.amount} onChange={event=>setProofConfirm(form=>({...form,amount:event.target.value}))}/></label>
+            <label>Medio de pago<select value={proofConfirm.method} onChange={event=>setProofConfirm(form=>({...form,method:event.target.value}))}><option value="yape">Yape</option><option value="plin">Plin</option></select></label>
+            <label>Monto recibido (S/)<input type="number" min=".01" max="100000000" step=".01" value={proofConfirm.amount} onChange={event=>setProofConfirm(form=>({...form,amount:event.target.value}))}/></label>
             <label>Fecha del ingreso<input type="date" min="1900-01-01" max={current} value={proofConfirm.date} onChange={event=>setProofConfirm(form=>({...form,date:event.target.value}))}/></label>
             <label>Código o número de operación<input maxLength={80} value={proofConfirm.receipt} onChange={event=>setProofConfirm(form=>({...form,receipt:event.target.value}))}/></label>
             <label>Nombre que envió<input maxLength={160} value={proofConfirm.sender} onChange={event=>setProofConfirm(form=>({...form,sender:event.target.value}))}/></label>
-            <label className="voucher-confirm"><input type="checkbox" checked={proofConfirm.checked} onChange={event=>setProofConfirm(form=>({...form,checked:event.target.checked}))}/><span>Confirmo que vi este ingreso en los Movimientos de mi cuenta Yape y revisé el monto.</span></label>
+            <label className="voucher-confirm"><input type="checkbox" checked={proofConfirm.checked} onChange={event=>setProofConfirm(form=>({...form,checked:event.target.checked}))}/><span>Confirmo que vi este ingreso en los movimientos de la cuenta receptora y revisé el monto.</span></label>
             <button type="button" disabled={saving||!proofConfirm.checked} onClick={confirmProofPayment}>{saving?'Registrando…':'Confirmar ingreso y registrar abono'}</button>
           </div>
         </div>

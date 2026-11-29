@@ -17,16 +17,16 @@ function analyzeYapeVoucher(array $config, array $proof): array {
         throw new YapeVoucherException('La imagen no está disponible.', 400);
     }
     $fields = ['amount','sender','recipient','receipt','date','time'];
-    $properties = ['is_yape'=>['type'=>'boolean']];
+    $properties = ['is_yape'=>['type'=>'boolean'], 'is_plin'=>['type'=>'boolean']];
     foreach ($fields as $field) $properties[$field] = ['type'=>['string','null']];
     $payload = [
         'model'=>$config['openai_voucher_model'] ?? 'gpt-6.1-terra',
         'store'=>false, 'reasoning'=>['effort'=>'low'], 'max_output_tokens'=>700,
         'input'=>[['role'=>'user','content'=>[
-            ['type'=>'input_text','text'=>'Lee esta captura de un posible pago por Yape. Extrae solo datos claramente visibles. amount: soles con punto decimal y dos decimales, sin S/. date: AAAA-MM-DD solo si se ve fecha completa; time: HH:MM en horario de Lima solo si se ve la hora. sender: quien envió, recipient: quien recibió, receipt: código o número de operación visible. Usa null si falta un dato o es dudoso. is_yape solo indica si parece una constancia de Yape; la imagen no demuestra que el dinero llegó ni que sea auténtica.'],
+            ['type'=>'input_text','text'=>'Lee esta captura de un posible pago por Yape o Plin. Extrae solo datos claramente visibles. is_yape debe ser true solo si el pago se hizo con Yape; is_plin debe ser true solo si se hizo con Plin, nunca ambos. Identifica el medio por quien envió el pago: si dice "Pagaste con Plin" y "Destino Yape", es Plin. amount: soles con punto decimal y dos decimales, sin S/. date: AAAA-MM-DD solo si se ve fecha completa; interpreta meses abreviados en español. time: HH:MM en horario de Lima y formato de 24 horas; convierte p. m. a 24 horas. sender: nombre de quien envió si está visible, de lo contrario null. recipient: nombre de quien recibió, incluso si está parcialmente oculto. receipt: código o número de operación completo visible, incluso con separadores. Usa null si falta un dato o es dudoso. La imagen no demuestra que el dinero llegó ni que sea auténtica.'],
             ['type'=>'input_image','image_url'=>'data:'.$proof['imagen_tipo'].';base64,'.base64_encode($proof['imagen']),'detail'=>'high'],
         ]]],
-        'text'=>['format'=>['type'=>'json_schema','name'=>'yape_voucher','strict'=>true,
+        'text'=>['format'=>['type'=>'json_schema','name'=>'payment_voucher','strict'=>true,
             'schema'=>['type'=>'object','properties'=>$properties,'required'=>array_keys($properties),'additionalProperties'=>false]]],
     ];
     $request = curl_init('https://api.openai.com/v1/responses');
@@ -44,7 +44,7 @@ function analyzeYapeVoucher(array $config, array $proof): array {
         $apiCode = is_string($apiCode) && preg_match('/^[a-zA-Z0-9_.-]{1,60}$/D', $apiCode) ? $apiCode : null;
         $diagnostic = 'OpenAI HTTP '.$status.($apiCode ? ' · '.$apiCode : '')
             .($curlNumber ? ' · cURL '.$curlNumber : '');
-        error_log('Análisis Yape: '.$diagnostic);
+        error_log('Análisis de comprobante: '.$diagnostic);
         throw new YapeVoucherException('La IA no pudo leer la captura ('.$diagnostic.').', 502);
     }
     $response = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
@@ -58,7 +58,8 @@ function analyzeYapeVoucher(array $config, array $proof): array {
         throw new YapeVoucherException('La IA no devolvió una lectura completa.', 502);
     }
     $analysis = json_decode($output, true, 512, JSON_THROW_ON_ERROR);
-    if (!is_array($analysis) || !is_bool($analysis['is_yape'] ?? null)) {
+    if (!is_array($analysis) || !is_bool($analysis['is_yape'] ?? null)
+        || !is_bool($analysis['is_plin'] ?? null)) {
         throw new YapeVoucherException('La lectura de la captura no fue válida.', 502);
     }
     foreach ($fields as $field) {
@@ -78,21 +79,37 @@ function yapeImageTimestamp(array $analysis): ?int {
     return $dateTime->getTimestamp();
 }
 
+function voucherMethod(array $analysis): ?string {
+    if (($analysis['is_yape'] ?? false) === true && ($analysis['is_plin'] ?? false) === false) return 'yape';
+    if (($analysis['is_plin'] ?? false) === true && ($analysis['is_yape'] ?? false) === false) return 'plin';
+    return null;
+}
+
+function voucherReferenceKey(string $receipt): string {
+    return strtoupper(preg_replace('/[^A-Z0-9]/i', '', $receipt));
+}
+
 function yapeVoucherFingerprint(array $analysis): ?string {
     foreach (['recipient','amount','date','time','receipt'] as $field) {
         if (!is_string($analysis[$field] ?? null)) return null;
     }
-    $receipt = strtoupper(preg_replace('/\s+/u', '', $analysis['receipt']));
-    if (!preg_match('/^\d{3}$/D', $receipt) && strlen($receipt) < 6) return null;
+    $method = voucherMethod($analysis);
+    if ($method === null) return null;
+    $receipt = $method === 'plin' ? voucherReferenceKey($analysis['receipt'])
+        : strtoupper(preg_replace('/\s+/u', '', $analysis['receipt']));
+    if ($method === 'plin' && !preg_match('/^\d{6,20}$/D', $receipt)) return null;
+    if ($method === 'yape' && !preg_match('/^\d{3}$/D', $receipt) && strlen($receipt) < 6) return null;
     $normalize = static fn (string $value): string => strtolower(trim(preg_replace('/\s+/u', ' ', $value)));
-    return hash('sha256', implode("\0", [
+    $parts = [
         $normalize($analysis['recipient']), $analysis['amount'], $analysis['date'],
         $analysis['time'], $normalize((string) ($analysis['sender'] ?? '')), $receipt,
-    ]));
+    ];
+    if ($method === 'plin') array_unshift($parts, 'plin');
+    return hash('sha256', implode("\0", $parts));
 }
 
 function yapeImageMatches(array $analysis, int $declaredCents, int $uploadedAt, string $recipientPrefix = 'Diego San'): bool {
-    if (($analysis['is_yape'] ?? false) !== true || !is_string($analysis['recipient'] ?? null)
+    if (voucherMethod($analysis) === null || !is_string($analysis['recipient'] ?? null)
         || !is_string($analysis['amount'] ?? null) || !is_string($analysis['date'] ?? null)
         || !is_string($analysis['time'] ?? null) || !is_string($analysis['receipt'] ?? null)) return false;
     $normalize = static fn (string $value): string => strtolower(trim(preg_replace('/\s+/u', ' ', $value)));
@@ -107,13 +124,14 @@ function yapeImageMatches(array $analysis, int $declaredCents, int $uploadedAt, 
 }
 
 function registerYapePayment(PDO $db, array $config, int $id, int $amount, string $date,
-    string $receipt, string $sender, bool $automatic = false, ?string $voucherFingerprint = null): array {
+    string $receipt, string $sender, bool $automatic = false, ?string $voucherFingerprint = null,
+    string $paymentMethod = 'yape'): array {
     $today = (new DateTimeImmutable('now', new DateTimeZone('America/Lima')))->format('Y-m-d');
     $parsedDate = preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
         ? DateTimeImmutable::createFromFormat('!Y-m-d', $date) : false;
     if ($id < 1 || $amount < 1 || $amount > 10000000000 || !$parsedDate
         || $parsedDate->format('Y-m-d') !== $date || $date < '1900-01-01' || $date > $today
-        || strlen($receipt) > 80 || strlen($sender) > 160) {
+        || strlen($receipt) > 80 || strlen($sender) > 160 || !in_array($paymentMethod, ['yape','plin'], true)) {
         throw new YapeVoucherException('Revisa el monto, la fecha y los datos del voucher.', 400);
     }
     if ($automatic && !preg_match('/^[a-f0-9]{64}$/D', $voucherFingerprint ?? '')) {
@@ -150,7 +168,7 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
         if ($loanIndex === null) throw new YapeVoucherException('El préstamo del comprobante ya no corresponde al cliente.');
         $loan = &$data['loans'][$loanIndex];
         $paid = 0;
-        $normalizedReceipt = strtoupper(preg_replace('/\s+/', '', $receipt));
+        $normalizedReceipt = voucherReferenceKey($receipt);
         foreach ($data['loans'] as $candidate) {
             foreach ($candidate['payments'] ?? [] as $payment) {
                 if (($payment['proofId'] ?? null) === $id) throw new YapeVoucherException('Este comprobante ya tiene un abono.');
@@ -158,7 +176,7 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
                     throw new YapeVoucherException('Este comprobante ya tiene un abono.');
                 }
                 if (strlen($normalizedReceipt) >= 6
-                    && strtoupper(preg_replace('/\s+/', '', (string) ($payment['voucherReference'] ?? ''))) === $normalizedReceipt) {
+                    && voucherReferenceKey((string) ($payment['voucherReference'] ?? '')) === $normalizedReceipt) {
                     throw new YapeVoucherException('Ese número de operación ya está registrado en otro abono.');
                 }
             }
@@ -177,7 +195,8 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
             'id'=>$paymentId, 'amount'=>$amount, 'date'=>$date,
             'createdAt'=>(int) round(microtime(true) * 1000),
             'proofId'=>$id, 'voucherReference'=>$receipt, 'voucherSender'=>$sender,
-            'verificationMethod'=>$automatic ? 'ai_image' : 'manual_yape',
+            'verificationMethod'=>$automatic ? 'ai_image' : 'manual_'.$paymentMethod,
+            'paymentMethod'=>$paymentMethod,
         ];
         if ($voucherFingerprint !== null) $paymentEntry['voucherFingerprint'] = $voucherFingerprint;
         $loan['payments'][] = $paymentEntry;

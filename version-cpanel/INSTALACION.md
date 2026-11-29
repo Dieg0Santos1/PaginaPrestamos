@@ -49,13 +49,13 @@ Esta opción depende de que tu proveedor tenga habilitada la función Git Versio
 
 Al actualizar la interfaz, repite la compilación y reemplaza `index.php`, `cliente.php`, `cliente-upload.js`, `clientes-admin.php` y `react-dist`. No importes de nuevo un respaldo a menos que quieras reemplazar el registro compartido. El código fuente `react-app`, `node_modules` y el JSON de respaldo no se suben a la carpeta pública.
 
-## Portal de clientes y capturas de Yape
+## Portal de clientes y capturas de Yape o Plin
 
 1. Si las tablas del portal aún no existen, importa `base.sql` en phpMyAdmin. Si ya existen, **no hay que cambiar la estructura de la base de datos**. El usuario de MySQL necesita `SELECT`, `INSERT`, `UPDATE` y `DELETE` sobre `cliente_accesos`, y `SELECT`, `INSERT` y `UPDATE` sobre `comprobantes_yape`. Comprueba que PHP tiene la extensión `fileinfo` y que los límites de subida permiten archivos de hasta 4 MB.
 2. Sube `cliente.php`, `cliente-upload.js` y `clientes-admin.php` junto a `index.php` en la raíz del subdominio. La carpeta `react-dist` debe contener la compilación nueva. Los comprobantes se almacenan en MySQL, no en una carpeta pública.
 3. En **Clientes → Nuevo cliente**, escribe un DNI distinto de ocho dígitos y una contraseña de al menos ocho caracteres en la sección de acceso, debajo de los datos de contacto. Al guardar, la clave aparece en la tabla, en la ficha al editar y en una ventana para copiarla. Para cambiarla, escribe otra en el formulario. Los accesos anteriores solo guardaban un hash y mostrarán «Clave anterior» hasta que les asignes una contraseña nueva.
 4. El cliente entra a `https://prestamos.dadtvplay.com/cliente.php` con su DNI y su clave. Puede ver únicamente los préstamos vinculados a su ficha y enviar una captura JPG, PNG o WebP de hasta 4 MB, indicando el préstamo y el monto enviado.
-5. En **Comprobantes**, revisa la captura y confirma el ingreso en Yape. Puedes analizarla con IA o registrar el pago manualmente desde la misma pantalla; ambos caminos muestran una confirmación antes de crear el abono.
+5. En **Comprobantes**, revisa la captura y confirma el ingreso en la cuenta receptora. Puedes analizarla con IA o registrar el pago manualmente desde la misma pantalla; ambos caminos muestran una confirmación antes de crear el abono. La tabla `comprobantes_yape` almacena las capturas de ambos medios por compatibilidad con la base existente; no hace falta modificar su estructura.
 
 ### Envío de acceso al guardar clientes
 
@@ -67,23 +67,31 @@ Para esta función publica `index.php` y la carpeta `react-dist` de la versión 
 
 En el archivo privado `/home/USUARIO/prestamos-config.php`, añade `'openai_api_key'=>'TU_CLAVE_API'` (sin publicarla ni subirla a GitHub). Opcionalmente puedes definir `'openai_voucher_model'=>'gpt-6.1-terra'`. PHP necesita la extensión cURL y salida HTTPS hacia `api.openai.com`. Cada clic en **Analizar voucher** hace una llamada a la API de OpenAI y puede generar un cargo según el uso de tu cuenta.
 
-La IA extrae monto, remitente, destinatario, fecha, hora y código visibles. En **Comprobantes**, revisa esos datos junto a la imagen. Confirma el ingreso en los Movimientos de tu propia cuenta Yape, corrige el monto o la fecha si hace falta y pulsa **Confirmar ingreso y registrar abono**. El sistema registra el abono y marca la captura como verificada en una sola operación; impide usar dos veces el mismo comprobante y avisa si el número de operación ya aparece en otro abono.
+La IA identifica si la captura es de Yape o Plin y extrae monto, remitente, destinatario, fecha, hora y código visibles. En **Comprobantes**, revisa esos datos junto a la imagen. Confirma el ingreso en los movimientos de la cuenta receptora, corrige el monto o la fecha si hace falta y pulsa **Confirmar ingreso y registrar abono**. El sistema registra el abono y marca la captura como verificada en una sola operación; impide usar dos veces el mismo comprobante y avisa si el número de operación ya aparece en otro abono.
 
-La captura y la lectura de IA no comprueban que el dinero llegó. Si no configuras la API, puedes usar **Registrar manualmente** tras verificar el movimiento en Yape.
+La captura y la lectura de IA no comprueban que el dinero llegó. Si no configuras la API, puedes usar **Registrar manualmente** tras verificar el movimiento en la cuenta receptora.
 
 ### Registro automático basado en la captura
 
-Para activarlo, añade `'yape_auto_ia_enabled'=>true` y `'yape_recipient_prefix'=>'Diego San'` al archivo privado `prestamos-config.php`. Publica también `prestamos-yape-service.php` y `cliente-upload.js` junto a `cliente.php`; el despliegue con `.cpanel.yml` ya los incluye. No hay cambios de base de datos ni del cron.
+Para activarlo en Yape y Plin, conserva `'yape_auto_ia_enabled'=>true` y `'yape_recipient_prefix'=>'Diego San'` en el archivo privado `prestamos-config.php`. Los nombres de estas opciones se mantienen para que la configuración actual siga funcionando. Publica `cliente.php`, `clientes-admin.php`, `prestamos-yape-service.php`, `cliente-upload.js` y la carpeta compilada `react-dist`; el despliegue con `.cpanel.yml` ya los incluye. No hay cambios de base de datos ni del cron.
 
 Al seleccionar una captura, el formulario se envía automáticamente si el préstamo y el monto están completos. Cada captura enviada mientras esté activo genera una solicitud de análisis a OpenAI y puede tener un costo. El cliente puede esperar hasta un minuto para recibir el resultado.
 
 Antes de guardar una captura, el servidor compara su hash con los archivos ya enviados y rechaza una imagen idéntica, incluso si la anterior quedó pendiente. Cuando la revisión automática está activa, la IA debe leer fecha, hora y monto del pago. Si faltan, la hora está en el futuro o pasaron más de diez minutos antes del envío, la captura se rechaza sin guardarse. También se rechaza si el monto leído no coincide con el declarado por el cliente. Si la API de IA falla, la captura queda pendiente para revisión manual en Comprobantes.
 
-Para registrar el abono automáticamente, la IA además debe leer que parece un comprobante de Yape, un receptor cuyo nombre empiece por «Diego San», un monto idéntico al declarado y un código de seguridad de tres dígitos o un número de operación de al menos seis caracteres. El servidor compara los datos extraídos con los abonos ya registrados para evitar duplicados, comprueba que el préstamo pertenezca al cliente y que el abono no supere el saldo. Solo entonces registra el pago, actualiza la caja mediante el abono y marca el comprobante «Registrado por IA». Si los otros datos no coinciden, el comprobante queda pendiente para revisión manual.
+Para registrar el abono automáticamente, la IA además debe identificar Yape o Plin, leer un receptor cuyo nombre empiece por «Diego San», un monto idéntico al declarado y un identificador de pago. Yape admite un código de seguridad de tres dígitos o un número de operación de al menos seis caracteres; Plin requiere un número de operación de al menos seis dígitos. Los separadores del número de Plin no afectan la comprobación de duplicados. El servidor compara los datos extraídos con los abonos ya registrados, comprueba que el préstamo pertenezca al cliente y que el abono no supere el saldo. Solo entonces registra el pago, actualiza la caja y marca el comprobante «Registrado por IA». Si los otros datos no coinciden, el comprobante queda pendiente para revisión manual.
 
-**La coincidencia en una captura no verifica que el dinero haya llegado a Yape.** Yape recomienda comprobar el ingreso en los movimientos del receptor. Esta opción registra abonos a partir de imágenes que podrían ser falsas; actívala únicamente si aceptas ese riesgo y revisa después los movimientos de tu cuenta. Para detener el registro automático, cambia `yape_auto_ia_enabled` a `false`.
+**La coincidencia en una captura no verifica que el dinero haya llegado.** Esta opción registra abonos a partir de imágenes que podrían ser falsas; revisa también los movimientos de la cuenta receptora. Para detener el registro automático, cambia `yape_auto_ia_enabled` a `false`.
 
 No publiques un respaldo JSON de clientes ni guardes las contraseñas de acceso en el repositorio. Para iniciar sesión se usa un hash en `cliente_accesos`; para mostrarlas al administrador se guarda una copia cifrada en la ficha del cliente dentro de `registro`. Los respaldos JSON incluyen esa copia cifrada y deben mantenerse privados. El cifrado depende de la contraseña de MySQL del archivo privado `prestamos-config.php`; si se cambia, las claves anteriores dejarán de poder mostrarse, aunque los clientes podrán seguir ingresando con su hash. La página local de Vite no tiene acceso al portal PHP.
+
+### Comprobantes de desembolso al crear préstamos
+
+En una base existente, ejecuta **una vez** `migracion-comprobantes-desembolso.sql` desde phpMyAdmin. La tabla nueva guarda la imagen privada y la vincula al préstamo al confirmar el guardado. `base.sql` también incluye la tabla para instalaciones nuevas. El usuario MySQL necesita `SELECT`, `INSERT`, `UPDATE` y `DELETE` sobre esta tabla. No vuelvas a importar un respaldo para esta función.
+
+En **Préstamos → Registrar préstamo**, escribe el monto prestado y pulsa **Adjuntar comprobante Yape o Plin**. Admite JPG o PNG de hasta 4 MB. La IA identifica el medio y comprueba que el monto visible coincida con el monto prestado. Si falla o no coincide, el comprobante no se vincula al préstamo; puedes adjuntar otro o quitarlo y guardar el préstamo sin imagen. Al cambiar el monto, debes adjuntar el comprobante otra vez.
+
+Publica `clientes-admin.php`, `prestamos-yape-service.php`, `index.php`, `react-dist` y actualiza también el archivo privado `/home/USUARIO/prestamos-whatsapp-cron.php`. El cron busca la imagen guardada para un préstamo nuevo, la sube temporalmente a Wasender y envía **una sola imagen con el texto habitual como pie**. Si no hay comprobante, envía el aviso de texto habitual. Esta función usa la misma clave de Wasender y la misma tarea cron. Los comprobantes no se publican mediante enlaces de tu sitio; Wasender recibe la imagen al enviarla.
 
 ## Activar avisos automáticos por WhatsApp
 

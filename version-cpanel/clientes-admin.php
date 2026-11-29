@@ -10,6 +10,7 @@ if (empty($_SERVER['HTTPS']) || $_SERVER['HTTPS'] === 'off') {
 }
 $path = dirname(__DIR__, 2).'/prestamos-config.php';
 $config = is_readable($path) ? require $path : [];
+require_once __DIR__.'/prestamos-yape-service.php';
 $user = $config['login_user'] ?? '';
 $password = $config['login_password'] ?? '';
 if (!is_string($user) || !is_string($password) || strlen($password) < 12) {
@@ -81,96 +82,81 @@ try {
         http_response_code(403);
         exit;
     }
+    if ($action === 'analyze-disbursement') {
+        $amount = $_POST['monto_centimos'] ?? '';
+        $file = $_FILES['captura'] ?? null;
+        if (!is_string($amount) || !preg_match('/^[1-9]\d{0,10}$/D', $amount)
+            || (int) $amount > 10000000000 || !is_array($file)
+            || is_array($file['error'] ?? null) || ($file['error'] ?? null) !== UPLOAD_ERR_OK
+            || ($file['size'] ?? 0) < 1 || $file['size'] > 4000000
+            || !is_uploaded_file($file['tmp_name'] ?? '')) {
+            http_response_code(400);
+            echo json_encode(['error'=>'Indica un monto válido y adjunta una imagen de hasta 4 MB.']);
+            exit;
+        }
+        $type = (new finfo(FILEINFO_MIME_TYPE))->file($file['tmp_name']);
+        if (!in_array($type, ['image/jpeg','image/png'], true) || @getimagesize($file['tmp_name']) === false) {
+            http_response_code(400);
+            echo json_encode(['error'=>'Adjunta una captura JPG o PNG.']);
+            exit;
+        }
+        $image = file_get_contents($file['tmp_name']);
+        if (!is_string($image)) { http_response_code(400); echo json_encode(['error'=>'No se pudo leer la captura.']); exit; }
+        try {
+            $analysis = analyzeYapeVoucher($config, ['imagen'=>$image, 'imagen_tipo'=>$type]);
+            $method = voucherMethod($analysis);
+            if ($method === null || !is_string($analysis['amount'] ?? null)) {
+                http_response_code(422);
+                echo json_encode(['error'=>'La IA no pudo identificar el medio y el monto del desembolso.']);
+                exit;
+            }
+            if ((int) str_replace('.', '', $analysis['amount']) !== (int) $amount) {
+                http_response_code(422);
+                echo json_encode(['error'=>'El monto del comprobante (S/ '.$analysis['amount'].') no coincide con el monto prestado.']);
+                exit;
+            }
+            $db->exec('DELETE FROM comprobantes_desembolso
+                WHERE prestamo_id IS NULL AND creado < NOW() - INTERVAL 1 DAY');
+            $duplicate = $db->prepare('SELECT token, prestamo_id, medio FROM comprobantes_desembolso
+                WHERE SHA2(imagen, 256)=? ORDER BY id DESC LIMIT 1');
+            $duplicate->execute([hash('sha256', $image)]);
+            $existing = $duplicate->fetch(PDO::FETCH_ASSOC);
+            if ($existing && $existing['prestamo_id'] !== null) {
+                http_response_code(409);
+                echo json_encode(['error'=>'Este comprobante ya está vinculado a otro préstamo.']);
+                exit;
+            }
+            if ($existing) {
+                echo json_encode(['token'=>$existing['token'], 'medio'=>$existing['medio'],
+                    'monto_centimos'=>(int) $amount], JSON_THROW_ON_ERROR);
+                exit;
+            }
+            $voucherToken = bin2hex(random_bytes(32));
+            $db->prepare('INSERT INTO comprobantes_desembolso
+                (token, monto_centimos, medio, imagen, imagen_tipo) VALUES (?, ?, ?, ?, ?)')
+                ->execute([$voucherToken, (int) $amount, $method, $image, $type]);
+            echo json_encode(['token'=>$voucherToken, 'medio'=>$method, 'monto_centimos'=>(int) $amount], JSON_THROW_ON_ERROR);
+        } catch (YapeVoucherException $error) {
+            http_response_code($error->httpStatus);
+            echo json_encode(['error'=>$error->getMessage()], JSON_THROW_ON_ERROR);
+        }
+        exit;
+    }
     $input = json_decode(file_get_contents('php://input'), true);
     if (!is_array($input)) { http_response_code(400); exit; }
     if ($action === 'analyze') {
         $id = filter_var($input['id'] ?? null, FILTER_VALIDATE_INT);
-        $apiKey = $config['openai_api_key'] ?? getenv('OPENAI_API_KEY');
-        if (!$id || !is_string($apiKey) || trim($apiKey) === '') {
-            http_response_code(503);
-            echo json_encode(['error'=>'Configura openai_api_key en prestamos-config.php para analizar vouchers.']);
-            exit;
-        }
+        if (!$id) { http_response_code(400); echo json_encode(['error'=>'Comprobante no válido.']); exit; }
         $query = $db->prepare("SELECT imagen, imagen_tipo FROM comprobantes_yape WHERE id=? AND estado='pendiente'");
         $query->execute([$id]);
         $proof = $query->fetch(PDO::FETCH_ASSOC);
         if (!$proof) { http_response_code(404); echo json_encode(['error'=>'Comprobante no disponible.']); exit; }
-        if (!in_array($proof['imagen_tipo'], ['image/jpeg','image/png','image/webp'], true)
-            || strlen($proof['imagen']) > 4000000 || !function_exists('curl_init')) {
-            http_response_code(503);
-            echo json_encode(['error'=>'La imagen o la extensión cURL no está disponible.']);
-            exit;
+        try {
+            echo json_encode(analyzeYapeVoucher($config, $proof), JSON_THROW_ON_ERROR);
+        } catch (YapeVoucherException $error) {
+            http_response_code($error->httpStatus);
+            echo json_encode(['error'=>$error->getMessage()], JSON_THROW_ON_ERROR);
         }
-        $fields = ['amount','sender','recipient','receipt','date','time'];
-        $properties = ['is_yape'=>['type'=>'boolean']];
-        foreach ($fields as $field) $properties[$field] = ['type'=>['string','null']];
-        $payload = [
-            'model'=>$config['openai_voucher_model'] ?? 'gpt-6.1-terra',
-            'store'=>false,
-            'reasoning'=>['effort'=>'low'],
-            'max_output_tokens'=>700,
-            'input'=>[[
-                'role'=>'user',
-                'content'=>[
-                    ['type'=>'input_text','text'=>'Lee esta captura de un posible pago por Yape. Extrae solamente lo que se vea con claridad. amount: soles con punto decimal y dos decimales, sin S/. date: AAAA-MM-DD solo si aparece fecha completa; time: HH:MM solo si aparece. sender: quien envió, recipient: quien recibió, receipt: código o número de operación visible. Usa null si un dato falta o es dudoso. is_yape indica si parece una constancia de Yape; no afirmes que el dinero llegó ni que la imagen es auténtica.'],
-                    ['type'=>'input_image','image_url'=>'data:'.$proof['imagen_tipo'].';base64,'.base64_encode($proof['imagen']),'detail'=>'high'],
-                ],
-            ]],
-            'text'=>['format'=>[
-                'type'=>'json_schema','name'=>'yape_voucher','strict'=>true,
-                'schema'=>['type'=>'object','properties'=>$properties,
-                    'required'=>array_keys($properties),'additionalProperties'=>false],
-            ]],
-        ];
-        $request = curl_init('https://api.openai.com/v1/responses');
-        curl_setopt_array($request, [
-            CURLOPT_POST=>true, CURLOPT_RETURNTRANSFER=>true,
-            CURLOPT_HTTPHEADER=>['Authorization: Bearer '.$apiKey, 'Content-Type: application/json'],
-            CURLOPT_POSTFIELDS=>json_encode($payload, JSON_THROW_ON_ERROR),
-            CURLOPT_CONNECTTIMEOUT=>10, CURLOPT_TIMEOUT=>60,
-            CURLOPT_FOLLOWLOCATION=>false,
-        ]);
-        $rawResponse = curl_exec($request);
-        $httpStatus = curl_getinfo($request, CURLINFO_HTTP_CODE);
-        $curlNumber = curl_errno($request);
-        curl_close($request);
-        if (!is_string($rawResponse) || $httpStatus !== 200) {
-            $apiError = is_string($rawResponse) ? json_decode($rawResponse, true) : null;
-            $apiCode = $apiError['error']['code'] ?? $apiError['error']['type'] ?? null;
-            $apiCode = is_string($apiCode) && preg_match('/^[a-zA-Z0-9_.-]{1,60}$/D', $apiCode) ? $apiCode : null;
-            $diagnostic = 'OpenAI HTTP '.$httpStatus.($apiCode ? ' · '.$apiCode : '')
-                .($curlNumber ? ' · cURL '.$curlNumber : '');
-            error_log('Análisis Yape: '.$diagnostic);
-            http_response_code(502);
-            echo json_encode(['error'=>'La IA no pudo leer el voucher ('.$diagnostic.').']);
-            exit;
-        }
-        $response = json_decode($rawResponse, true, 512, JSON_THROW_ON_ERROR);
-        $output = null;
-        foreach ($response['output'] ?? [] as $item) {
-            foreach ($item['content'] ?? [] as $content) {
-                if (($content['type'] ?? '') === 'output_text') $output = $content['text'] ?? null;
-            }
-        }
-        if (($response['status'] ?? '') !== 'completed' || !is_string($output)) {
-            http_response_code(502);
-            echo json_encode(['error'=>'La IA no devolvió una lectura completa.']);
-            exit;
-        }
-        $analysis = json_decode($output, true, 512, JSON_THROW_ON_ERROR);
-        if (!is_array($analysis) || !is_bool($analysis['is_yape'] ?? null)) {
-            http_response_code(502);
-            echo json_encode(['error'=>'La lectura del voucher no fue válida.']);
-            exit;
-        }
-        foreach ($fields as $field) {
-            if (!is_string($analysis[$field] ?? null)) $analysis[$field] = null;
-            elseif (strlen($analysis[$field]) > 160) $analysis[$field] = substr($analysis[$field], 0, 160);
-        }
-        if ($analysis['amount'] !== null && !preg_match('/^\d{1,8}\.\d{2}$/D', $analysis['amount'])) $analysis['amount'] = null;
-        if ($analysis['date'] !== null && !preg_match('/^\d{4}-\d{2}-\d{2}$/D', $analysis['date'])) $analysis['date'] = null;
-        if ($analysis['time'] !== null && !preg_match('/^\d{2}:\d{2}$/D', $analysis['time'])) $analysis['time'] = null;
-        echo json_encode($analysis, JSON_THROW_ON_ERROR);
         exit;
     }
     if ($action === 'confirm-payment') {
@@ -179,13 +165,15 @@ try {
         $date = $input['fecha'] ?? null;
         $receipt = $input['recibo'] ?? '';
         $sender = $input['remitente'] ?? '';
+        $paymentMethod = $input['medio'] ?? 'yape';
         $today = (new DateTimeImmutable('now', new DateTimeZone('America/Lima')))->format('Y-m-d');
         $parsedDate = is_string($date) && preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
             ? DateTimeImmutable::createFromFormat('!Y-m-d', $date) : false;
         if (!is_int($id) || $id < 1 || !is_int($amount) || $amount < 1 || $amount > 10000000000
             || !$parsedDate || $parsedDate->format('Y-m-d') !== $date || $date < '1900-01-01' || $date > $today
             || !is_string($receipt) || strlen($receipt) > 80
-            || !is_string($sender) || strlen($sender) > 160) {
+            || !is_string($sender) || strlen($sender) > 160
+            || !in_array($paymentMethod, ['yape','plin'], true)) {
             http_response_code(400);
             echo json_encode(['error'=>'Revisa el monto, la fecha y los datos del voucher.']);
             exit;
@@ -227,12 +215,12 @@ try {
         if ($loanIndex === null) $reject(409, 'El préstamo del comprobante ya no corresponde al cliente.');
         $loan = &$data['loans'][$loanIndex];
         $paid = 0;
-        $normalizedReceipt = strtoupper(preg_replace('/\s+/', '', $receipt));
+        $normalizedReceipt = voucherReferenceKey($receipt);
         foreach ($data['loans'] as $candidate) {
             foreach ($candidate['payments'] ?? [] as $payment) {
                 if (($payment['proofId'] ?? null) === $id) $reject(409, 'Este comprobante ya tiene un abono.');
                 if (strlen($normalizedReceipt) >= 6
-                    && strtoupper(preg_replace('/\s+/', '', (string) ($payment['voucherReference'] ?? ''))) === $normalizedReceipt) {
+                    && voucherReferenceKey((string) ($payment['voucherReference'] ?? '')) === $normalizedReceipt) {
                     $reject(409, 'Ese número de operación ya está registrado en otro abono.');
                 }
             }
@@ -251,6 +239,7 @@ try {
             'id'=>$paymentId, 'amount'=>$amount, 'date'=>$date,
             'createdAt'=>(int) round(microtime(true) * 1000),
             'proofId'=>$id, 'voucherReference'=>$receipt, 'voucherSender'=>$sender,
+            'verificationMethod'=>'manual_'.$paymentMethod, 'paymentMethod'=>$paymentMethod,
         ];
         $db->prepare('UPDATE registro SET datos=?, revision=revision+1 WHERE id=1')
             ->execute([json_encode($data, JSON_THROW_ON_ERROR)]);

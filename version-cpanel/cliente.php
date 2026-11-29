@@ -120,11 +120,11 @@ try {
                                 $analysis = analyzeYapeVoucher($config, ['imagen'=>$image, 'imagen_tipo'=>$type]);
                                 $paymentAt = yapeImageTimestamp($analysis);
                                 if ($paymentAt === null) {
-                                    $message = 'La captura debe mostrar claramente la fecha y hora del yapeo.';
+                                    $message = 'La captura debe mostrar claramente la fecha y hora del pago.';
                                 } elseif ($paymentAt > $uploadedAt) {
                                     $message = 'La fecha u hora del comprobante es posterior al envío. Revísala.';
                                 } elseif ($uploadedAt - $paymentAt > 600) {
-                                    $message = 'Pasaron más de 10 minutos desde el yapeo. No se aceptó la captura.';
+                                    $message = 'Pasaron más de 10 minutos desde el pago. No se aceptó la captura.';
                                 }
                                 if ($message === '') {
                                     if (!is_string($analysis['amount'] ?? null)) {
@@ -134,7 +134,7 @@ try {
                                     }
                                 }
                             } catch (Throwable $error) {
-                                error_log('Yape auto: '.get_class($error));
+                                error_log('Comprobante auto: '.get_class($error));
                                 $analysis = null;
                                 $automaticReviewFailed = true;
                             }
@@ -151,11 +151,11 @@ try {
                             }
                         }
                         if ($message === '' && $analysis && is_string($analysis['receipt'] ?? null)) {
-                            $receipt = strtoupper(preg_replace('/\s+/', '', $analysis['receipt']));
+                            $receipt = voucherReferenceKey($analysis['receipt']);
                             if (strlen($receipt) >= 6) {
                                 foreach ($data['loans'] ?? [] as $existingLoan) {
                                     foreach ($existingLoan['payments'] ?? [] as $payment) {
-                                        if (strtoupper(preg_replace('/\s+/', '', (string) ($payment['voucherReference'] ?? ''))) === $receipt) {
+                                        if (voucherReferenceKey((string) ($payment['voucherReference'] ?? '')) === $receipt) {
                                             $message = 'Ese número de operación ya está registrado. No vuelvas a subir el comprobante.';
                                             break 2;
                                         }
@@ -173,10 +173,11 @@ try {
                                 (string) ($config['yape_recipient_prefix'] ?? 'Diego San'))) {
                                 try {
                                     registerYapePayment($db, $config, $proofId, $cents, $analysis['date'],
-                                        $analysis['receipt'], $analysis['sender'] ?? '', true, $voucherFingerprint);
+                                        $analysis['receipt'], $analysis['sender'] ?? '', true, $voucherFingerprint,
+                                        voucherMethod($analysis) ?? 'yape');
                                     $registeredAutomatically = true;
                                 } catch (Throwable $error) {
-                                    error_log('Yape auto: '.get_class($error));
+                                    error_log('Comprobante auto: '.get_class($error));
                                     $automaticReviewFailed = true;
                                 }
                             }
@@ -382,7 +383,7 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
 </section>
 <section class="panel" aria-labelledby="upload-title">
   <p class="eyebrow">Pagos</p>
-  <h2 id="upload-title">Enviar comprobante de Yape</h2>
+  <h2 id="upload-title">Enviar comprobante de Yape o Plin</h2>
   <p class="section-subtitle">Indica el préstamo y el monto. Al adjuntar la captura, se analizará y enviará automáticamente.</p>
   <form method="post" enctype="multipart/form-data" data-yape-upload>
     <input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>">
@@ -397,11 +398,11 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
         <input name="monto" type="number" inputmode="decimal" min="0.01" max="99999999.99" step="0.01" placeholder="0.00" required>
       </label>
     </div>
-    <label>Captura de Yape
+    <label>Captura de Yape o Plin
       <input name="captura" type="file" accept="image/jpeg,image/png,image/webp" required>
       <span class="hint">JPG, PNG o WebP · máximo 4 MB</span>
     </label>
-    <p class="hint" data-yape-status role="status" aria-live="polite">La captura debe mostrar fecha y hora del yapeo y enviarse dentro de los 10 minutos.</p>
+    <p class="hint" data-yape-status role="status" aria-live="polite">La captura debe mostrar fecha y hora del pago y enviarse dentro de los 10 minutos.</p>
     <button class="primary" type="submit" <?= !$loans ? 'disabled' : '' ?>>Enviar comprobante</button>
   </form>
 </section>

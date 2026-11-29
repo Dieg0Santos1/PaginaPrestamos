@@ -141,6 +141,41 @@ try {
                 }
             }
         }
+        $voucherToken = $request->disbursement_voucher ?? null;
+        if ($voucherToken !== null) {
+            if (!is_string($voucherToken) || !preg_match('/^[a-f0-9]{64}$/D', $voucherToken)
+                || !empty($request->restore)) {
+                $db->rollBack();
+                http_response_code(400);
+                exit;
+            }
+            $oldSnapshot = json_decode($previous['datos'], false, 512, JSON_THROW_ON_ERROR);
+            $oldIds = [];
+            foreach ($oldSnapshot->loans ?? [] as $oldLoan) {
+                if (is_string($oldLoan->id ?? null)) $oldIds[$oldLoan->id] = true;
+            }
+            $newLoans = array_values(array_filter($request->data->loans,
+                static fn ($loan) => is_string($loan->id ?? null) && !isset($oldIds[$loan->id])));
+            if (count($newLoans) !== 1 || ($newLoans[0]->type ?? null) !== 'new'
+                || !is_int($newLoans[0]->principal ?? null)) {
+                $db->rollBack();
+                http_response_code(400);
+                exit;
+            }
+            $voucherQuery = $db->prepare('SELECT monto_centimos FROM comprobantes_desembolso
+                WHERE token=? AND prestamo_id IS NULL AND creado >= NOW() - INTERVAL 1 DAY FOR UPDATE');
+            $voucherQuery->execute([$voucherToken]);
+            $voucherAmount = $voucherQuery->fetchColumn();
+            if ($voucherAmount === false || (int) $voucherAmount !== $newLoans[0]->principal) {
+                $db->rollBack();
+                http_response_code(409);
+                header('Content-Type: application/json');
+                echo json_encode(['error'=>'El comprobante no corresponde al monto prestado. Vuelve a adjuntarlo.']);
+                exit;
+            }
+            $db->prepare('UPDATE comprobantes_desembolso SET prestamo_id=? WHERE token=? AND prestamo_id IS NULL')
+                ->execute([$newLoans[0]->id, $voucherToken]);
+        }
         if (!empty($config['whatsapp_auto_enabled']) && empty($request->restore)) {
             $oldData = json_decode($previous['datos'], false, 512, JSON_THROW_ON_ERROR);
             $oldLoans = [];
