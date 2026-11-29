@@ -125,6 +125,13 @@ try {
                                 } elseif ($uploadedAt - $paymentAt > 600) {
                                     $message = 'Pasaron más de 10 minutos desde el yapeo. No se aceptó la captura.';
                                 }
+                                if ($message === '') {
+                                    if (!is_string($analysis['amount'] ?? null)) {
+                                        $message = 'No se pudo leer el monto del comprobante. Sube una captura más clara.';
+                                    } elseif ((int) str_replace('.', '', $analysis['amount']) !== $cents) {
+                                        $message = 'El monto leído no coincide con el monto que declaraste. Revisa el monto antes de enviarlo.';
+                                    }
+                                }
                             } catch (Throwable $error) {
                                 error_log('Yape auto: '.get_class($error));
                                 $message = 'No se pudo revisar la captura con IA. Inténtalo más tarde.';
