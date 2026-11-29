@@ -36,10 +36,16 @@ function analyzeYapeVoucher(array $config, array $proof): array {
         CURLOPT_CONNECTTIMEOUT=>10, CURLOPT_TIMEOUT=>60, CURLOPT_FOLLOWLOCATION=>false]);
     $raw = curl_exec($request);
     $status = curl_getinfo($request, CURLINFO_HTTP_CODE);
+    $curlNumber = curl_errno($request);
     curl_close($request);
     if (!is_string($raw) || $status !== 200) {
-        error_log('Análisis Yape: API HTTP '.$status);
-        throw new YapeVoucherException('La IA no pudo leer la captura.', 502);
+        $apiError = is_string($raw) ? json_decode($raw, true) : null;
+        $apiCode = $apiError['error']['code'] ?? $apiError['error']['type'] ?? null;
+        $apiCode = is_string($apiCode) && preg_match('/^[a-zA-Z0-9_.-]{1,60}$/D', $apiCode) ? $apiCode : null;
+        $diagnostic = 'OpenAI HTTP '.$status.($apiCode ? ' · '.$apiCode : '')
+            .($curlNumber ? ' · cURL '.$curlNumber : '');
+        error_log('Análisis Yape: '.$diagnostic);
+        throw new YapeVoucherException('La IA no pudo leer la captura ('.$diagnostic.').', 502);
     }
     $response = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
     $output = null;

@@ -132,11 +132,17 @@ try {
         ]);
         $rawResponse = curl_exec($request);
         $httpStatus = curl_getinfo($request, CURLINFO_HTTP_CODE);
+        $curlNumber = curl_errno($request);
         curl_close($request);
         if (!is_string($rawResponse) || $httpStatus !== 200) {
-            error_log('Análisis Yape: API HTTP '.$httpStatus);
+            $apiError = is_string($rawResponse) ? json_decode($rawResponse, true) : null;
+            $apiCode = $apiError['error']['code'] ?? $apiError['error']['type'] ?? null;
+            $apiCode = is_string($apiCode) && preg_match('/^[a-zA-Z0-9_.-]{1,60}$/D', $apiCode) ? $apiCode : null;
+            $diagnostic = 'OpenAI HTTP '.$httpStatus.($apiCode ? ' · '.$apiCode : '')
+                .($curlNumber ? ' · cURL '.$curlNumber : '');
+            error_log('Análisis Yape: '.$diagnostic);
             http_response_code(502);
-            echo json_encode(['error'=>'La IA no pudo leer el voucher. Revisa la clave API o inténtalo de nuevo.']);
+            echo json_encode(['error'=>'La IA no pudo leer el voucher ('.$diagnostic.').']);
             exit;
         }
         $response = json_decode($rawResponse, true, 512, JSON_THROW_ON_ERROR);
