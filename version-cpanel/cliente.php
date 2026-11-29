@@ -104,32 +104,77 @@ try {
                 $message = 'Usa una captura JPG, PNG o WebP.';
             } else {
                 $image = file_get_contents($file['tmp_name']);
-                $insert = $db->prepare('INSERT INTO comprobantes_yape
-                    (dni, prestamo_id, monto_centimos, imagen, imagen_tipo) VALUES (?, ?, ?, ?, ?)');
-                $insert->execute([$dni, $loanId, $cents, $image, $type]);
-                $proofId = (int) $db->lastInsertId();
-                $registeredAutomatically = false;
-                if (!empty($config['yape_auto_ia_enabled'])) {
-                    try {
-                        $proofQuery = $db->prepare('SELECT imagen, imagen_tipo, UNIX_TIMESTAMP(creado) AS uploaded_at
-                            FROM comprobantes_yape WHERE id=? AND dni=? AND estado=\'pendiente\'');
-                        $proofQuery->execute([$proofId, $dni]);
-                        $proof = $proofQuery->fetch(PDO::FETCH_ASSOC);
-                        if ($proof) {
-                            $analysis = analyzeYapeVoucher($config, $proof);
-                            $recipientPrefix = (string) ($config['yape_recipient_prefix'] ?? 'Diego San');
-                            if (yapeImageMatches($analysis, $cents, (int) $proof['uploaded_at'], $recipientPrefix)) {
-                                registerYapePayment($db, $config, $proofId, $cents, $analysis['date'],
-                                    $analysis['receipt'], $analysis['sender'] ?? '', true);
-                                $registeredAutomatically = true;
+                if (!is_string($image)) {
+                    $message = 'No se pudo leer la captura. Inténtalo de nuevo.';
+                } else {
+                    $duplicate = $db->prepare('SELECT id FROM comprobantes_yape WHERE SHA2(imagen, 256)=? LIMIT 1');
+                    $duplicate->execute([hash('sha256', $image)]);
+                    if ($duplicate->fetchColumn()) {
+                        $message = 'Este comprobante ya fue enviado. Revisa su estado antes de volver a subirlo.';
+                    } else {
+                        $analysis = null;
+                        $uploadedAt = time();
+                        if (!empty($config['yape_auto_ia_enabled'])) {
+                            try {
+                                $analysis = analyzeYapeVoucher($config, ['imagen'=>$image, 'imagen_tipo'=>$type]);
+                                $paymentAt = yapeImageTimestamp($analysis);
+                                if ($paymentAt === null) {
+                                    $message = 'La captura debe mostrar claramente la fecha y hora del yapeo.';
+                                } elseif ($paymentAt > $uploadedAt) {
+                                    $message = 'La fecha u hora del comprobante es posterior al envío. Revísala.';
+                                } elseif ($uploadedAt - $paymentAt > 600) {
+                                    $message = 'Pasaron más de 10 minutos desde el yapeo. No se aceptó la captura.';
+                                }
+                            } catch (Throwable $error) {
+                                error_log('Yape auto: '.get_class($error));
+                                $message = 'No se pudo revisar la captura con IA. Inténtalo más tarde.';
                             }
                         }
-                    } catch (Throwable $error) {
-                        error_log('Yape auto: '.get_class($error));
+                        $voucherFingerprint = $analysis ? yapeVoucherFingerprint($analysis) : null;
+                        if ($message === '' && $voucherFingerprint !== null) {
+                            foreach ($data['loans'] ?? [] as $existingLoan) {
+                                foreach ($existingLoan['payments'] ?? [] as $payment) {
+                                    if (($payment['voucherFingerprint'] ?? null) === $voucherFingerprint) {
+                                        $message = 'Este comprobante ya tiene un abono registrado.';
+                                        break 2;
+                                    }
+                                }
+                            }
+                        }
+                        if ($message === '' && $analysis && is_string($analysis['receipt'] ?? null)) {
+                            $receipt = strtoupper(preg_replace('/\s+/', '', $analysis['receipt']));
+                            if (strlen($receipt) >= 6) {
+                                foreach ($data['loans'] ?? [] as $existingLoan) {
+                                    foreach ($existingLoan['payments'] ?? [] as $payment) {
+                                        if (strtoupper(preg_replace('/\s+/', '', (string) ($payment['voucherReference'] ?? ''))) === $receipt) {
+                                            $message = 'Ese número de operación ya está registrado. No vuelvas a subir el comprobante.';
+                                            break 2;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if ($message === '') {
+                            $insert = $db->prepare('INSERT INTO comprobantes_yape
+                                (dni, prestamo_id, monto_centimos, imagen, imagen_tipo) VALUES (?, ?, ?, ?, ?)');
+                            $insert->execute([$dni, $loanId, $cents, $image, $type]);
+                            $proofId = (int) $db->lastInsertId();
+                            $registeredAutomatically = false;
+                            if ($analysis && yapeImageMatches($analysis, $cents, $uploadedAt,
+                                (string) ($config['yape_recipient_prefix'] ?? 'Diego San'))) {
+                                try {
+                                    registerYapePayment($db, $config, $proofId, $cents, $analysis['date'],
+                                        $analysis['receipt'], $analysis['sender'] ?? '', true, $voucherFingerprint);
+                                    $registeredAutomatically = true;
+                                } catch (Throwable $error) {
+                                    error_log('Yape auto: '.get_class($error));
+                                }
+                            }
+                            header('Location: cliente.php?enviado='.($registeredAutomatically ? 'auto' : '1'), true, 303);
+                            exit;
+                        }
                     }
                 }
-                header('Location: cliente.php?enviado='.($registeredAutomatically ? 'auto' : '1'), true, 303);
-                exit;
             }
         }
     }
@@ -327,7 +372,7 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
 <section class="panel" aria-labelledby="upload-title">
   <p class="eyebrow">Pagos</p>
   <h2 id="upload-title">Enviar comprobante de Yape</h2>
-  <p class="section-subtitle">La captura se revisará al enviarla. Si falta algún dato, quedará pendiente de revisión.</p>
+  <p class="section-subtitle">Envía una captura con fecha y hora visibles dentro de los 10 minutos posteriores al yapeo.</p>
   <form method="post" enctype="multipart/form-data">
     <input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>">
     <div class="fields">

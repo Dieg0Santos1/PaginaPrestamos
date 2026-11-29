@@ -71,6 +71,26 @@ function analyzeYapeVoucher(array $config, array $proof): array {
     return $analysis;
 }
 
+function yapeImageTimestamp(array $analysis): ?int {
+    if (!is_string($analysis['date'] ?? null) || !is_string($analysis['time'] ?? null)) return null;
+    $dateTime = DateTimeImmutable::createFromFormat('!Y-m-d H:i', $analysis['date'].' '.$analysis['time'], new DateTimeZone('America/Lima'));
+    if (!$dateTime || $dateTime->format('Y-m-d H:i') !== $analysis['date'].' '.$analysis['time']) return null;
+    return $dateTime->getTimestamp();
+}
+
+function yapeVoucherFingerprint(array $analysis): ?string {
+    foreach (['recipient','amount','date','time','receipt'] as $field) {
+        if (!is_string($analysis[$field] ?? null)) return null;
+    }
+    $receipt = strtoupper(preg_replace('/\s+/u', '', $analysis['receipt']));
+    if (!preg_match('/^\d{3}$/D', $receipt) && strlen($receipt) < 6) return null;
+    $normalize = static fn (string $value): string => strtolower(trim(preg_replace('/\s+/u', ' ', $value)));
+    return hash('sha256', implode("\0", [
+        $normalize($analysis['recipient']), $analysis['amount'], $analysis['date'],
+        $analysis['time'], $normalize((string) ($analysis['sender'] ?? '')), $receipt,
+    ]));
+}
+
 function yapeImageMatches(array $analysis, int $declaredCents, int $uploadedAt, string $recipientPrefix = 'Diego San'): bool {
     if (($analysis['is_yape'] ?? false) !== true || !is_string($analysis['recipient'] ?? null)
         || !is_string($analysis['amount'] ?? null) || !is_string($analysis['date'] ?? null)
@@ -80,16 +100,14 @@ function yapeImageMatches(array $analysis, int $declaredCents, int $uploadedAt, 
     if (!str_starts_with($normalize($analysis['recipient']), $normalize($recipientPrefix))) return false;
     if (!preg_match('/^\d{1,8}\.\d{2}$/D', $analysis['amount'])
         || (int) str_replace('.', '', $analysis['amount']) !== $declaredCents) return false;
-    $receipt = trim($analysis['receipt']);
-    if (strlen(preg_replace('/\s+/', '', $receipt)) < 6) return false;
-    $dateTime = DateTimeImmutable::createFromFormat('!Y-m-d H:i', $analysis['date'].' '.$analysis['time'], new DateTimeZone('America/Lima'));
-    if (!$dateTime || $dateTime->format('Y-m-d H:i') !== $analysis['date'].' '.$analysis['time']) return false;
-    $paymentAt = $dateTime->getTimestamp();
+    if (yapeVoucherFingerprint($analysis) === null) return false;
+    $paymentAt = yapeImageTimestamp($analysis);
+    if ($paymentAt === null) return false;
     return $paymentAt <= $uploadedAt && $paymentAt >= $uploadedAt - 600;
 }
 
 function registerYapePayment(PDO $db, array $config, int $id, int $amount, string $date,
-    string $receipt, string $sender, bool $automatic = false): array {
+    string $receipt, string $sender, bool $automatic = false, ?string $voucherFingerprint = null): array {
     $today = (new DateTimeImmutable('now', new DateTimeZone('America/Lima')))->format('Y-m-d');
     $parsedDate = preg_match('/^\d{4}-\d{2}-\d{2}$/D', $date)
         ? DateTimeImmutable::createFromFormat('!Y-m-d', $date) : false;
@@ -97,6 +115,9 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
         || $parsedDate->format('Y-m-d') !== $date || $date < '1900-01-01' || $date > $today
         || strlen($receipt) > 80 || strlen($sender) > 160) {
         throw new YapeVoucherException('Revisa el monto, la fecha y los datos del voucher.', 400);
+    }
+    if ($automatic && !preg_match('/^[a-f0-9]{64}$/D', $voucherFingerprint ?? '')) {
+        throw new YapeVoucherException('No se pudo identificar el comprobante para evitar duplicados.', 400);
     }
     $receipt = trim(preg_replace('/[\r\n]+/', ' ', $receipt));
     $sender = trim(preg_replace('/[\r\n]+/', ' ', $sender));
@@ -133,6 +154,9 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
         foreach ($data['loans'] as $candidate) {
             foreach ($candidate['payments'] ?? [] as $payment) {
                 if (($payment['proofId'] ?? null) === $id) throw new YapeVoucherException('Este comprobante ya tiene un abono.');
+                if ($voucherFingerprint !== null && ($payment['voucherFingerprint'] ?? null) === $voucherFingerprint) {
+                    throw new YapeVoucherException('Este comprobante ya tiene un abono.');
+                }
                 if (strlen($normalizedReceipt) >= 6
                     && strtoupper(preg_replace('/\s+/', '', (string) ($payment['voucherReference'] ?? ''))) === $normalizedReceipt) {
                     throw new YapeVoucherException('Ese número de operación ya está registrado en otro abono.');
@@ -149,12 +173,14 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
         $hex = bin2hex($bytes);
         $paymentId = substr($hex, 0, 8).'-'.substr($hex, 8, 4).'-'.substr($hex, 12, 4)
             .'-'.substr($hex, 16, 4).'-'.substr($hex, 20);
-        $loan['payments'][] = [
+        $paymentEntry = [
             'id'=>$paymentId, 'amount'=>$amount, 'date'=>$date,
             'createdAt'=>(int) round(microtime(true) * 1000),
             'proofId'=>$id, 'voucherReference'=>$receipt, 'voucherSender'=>$sender,
             'verificationMethod'=>$automatic ? 'ai_image' : 'manual_yape',
         ];
+        if ($voucherFingerprint !== null) $paymentEntry['voucherFingerprint'] = $voucherFingerprint;
+        $loan['payments'][] = $paymentEntry;
         $db->prepare('UPDATE registro SET datos=?, revision=revision+1 WHERE id=1')
             ->execute([json_encode($data, JSON_THROW_ON_ERROR)]);
         $status = $automatic ? 'auto_ia' : 'verificado';
