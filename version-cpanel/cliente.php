@@ -24,6 +24,8 @@ $_SESSION['token'] ??= bin2hex(random_bytes(32));
 $escape = static fn ($value): string => htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 $money = static fn (int $cents): string => 'S/ '.number_format($cents/100, 2, '.', ',');
 $message = '';
+$section = $_GET['seccion'] ?? 'panel';
+if (!is_string($section) || !in_array($section, ['panel','enviados','recibidos'], true)) $section = 'panel';
 try {
     $db = new PDO('mysql:host='.$config['host'].';dbname='.$config['database'].';charset=utf8mb4',
         $config['user'], $config['password'],
@@ -82,6 +84,38 @@ try {
         } else {
             $authenticated = false;
         }
+    }
+    if (isset($_GET['imagen_enviada'], $_GET['imagen_recibida'])) {
+        http_response_code(400);
+        exit;
+    }
+    if (isset($_GET['imagen_enviada']) || isset($_GET['imagen_recibida'])) {
+        if (!$authenticated) { http_response_code(404); exit; }
+        $received = isset($_GET['imagen_recibida']);
+        $imageId = filter_var($received ? $_GET['imagen_recibida'] : $_GET['imagen_enviada'], FILTER_VALIDATE_INT);
+        if (!$imageId || $imageId < 1) { http_response_code(404); exit; }
+        if ($received) {
+            $query = $db->prepare('SELECT prestamo_id, imagen, imagen_tipo FROM comprobantes_desembolso WHERE id=?');
+            $query->execute([$imageId]);
+            $image = $query->fetch(PDO::FETCH_ASSOC);
+            $ownedLoanIds = array_column($loans, 'id');
+            if (!$image || !in_array($image['prestamo_id'], $ownedLoanIds, true)) { http_response_code(404); exit; }
+        } else {
+            $query = $db->prepare('SELECT imagen, imagen_tipo FROM comprobantes_yape WHERE id=? AND dni=?');
+            $query->execute([$imageId, $dni]);
+            $image = $query->fetch(PDO::FETCH_ASSOC);
+            if (!$image) { http_response_code(404); exit; }
+        }
+        if (!in_array($image['imagen_tipo'], ['image/jpeg','image/png','image/webp'], true)) {
+            http_response_code(404);
+            exit;
+        }
+        $extension = ['image/jpeg'=>'jpg','image/png'=>'png','image/webp'=>'webp'][$image['imagen_tipo']];
+        header('Content-Type: '.$image['imagen_tipo']);
+        header('Content-Disposition: '.(isset($_GET['descargar']) ? 'attachment' : 'inline')
+            .'; filename="comprobante-'.($received ? 'recibido' : 'enviado').'-'.$imageId.'.'.$extension.'"');
+        echo $image['imagen'];
+        exit;
     }
     if ($authenticated && $post && isset($_POST['upload'])) {
         $loanId = $_POST['prestamo'] ?? '';
@@ -181,7 +215,7 @@ try {
                                     $automaticReviewFailed = true;
                                 }
                             }
-                            header('Location: cliente.php?enviado='.($registeredAutomatically ? 'auto' : ($automaticReviewFailed ? 'revision' : '1')), true, 303);
+                            header('Location: cliente.php?seccion=enviados&enviado='.($registeredAutomatically ? 'auto' : ($automaticReviewFailed ? 'revision' : '1')), true, 303);
                             exit;
                         }
                     }
@@ -190,11 +224,27 @@ try {
         }
     }
     $proofs = [];
-    if ($authenticated) {
-        $query = $db->prepare('SELECT prestamo_id, monto_centimos, estado, creado
-            FROM comprobantes_yape WHERE dni=? ORDER BY creado DESC LIMIT 30');
+    if ($authenticated && $section === 'enviados') {
+        $query = $db->prepare('SELECT id, prestamo_id, monto_centimos, estado, creado
+            FROM comprobantes_yape WHERE dni=? ORDER BY creado DESC, id DESC');
         $query->execute([$dni]);
         $proofs = $query->fetchAll(PDO::FETCH_ASSOC);
+    }
+    $receivedProofs = [];
+    $receivedUnavailable = false;
+    if ($authenticated && $section === 'recibidos' && $loans) {
+        $loanIds = array_column($loans, 'id');
+        $placeholders = implode(',', array_fill(0, count($loanIds), '?'));
+        try {
+            $query = $db->prepare('SELECT id, prestamo_id, monto_centimos, medio, creado
+                FROM comprobantes_desembolso WHERE prestamo_id IN ('.$placeholders.')
+                ORDER BY creado DESC, id DESC');
+            $query->execute($loanIds);
+            $receivedProofs = $query->fetchAll(PDO::FETCH_ASSOC);
+        } catch (PDOException $error) {
+            if (($error->errorInfo[1] ?? null) !== 1146) throw $error;
+            $receivedUnavailable = true;
+        }
     }
 } catch (Throwable $error) {
     error_log('Portal cliente: '.get_class($error));
@@ -202,6 +252,7 @@ try {
     exit('El portal no está disponible en este momento.');
 }
 $loanCards = [];
+$loanNumbers = [];
 $totalBalance = 0;
 $nextDue = null;
 $today = (new DateTimeImmutable('now', new DateTimeZone('America/Lima')))->format('Y-m-d');
@@ -228,6 +279,7 @@ if ($authenticated) {
             $installments[] = ['number'=>$i+1,'date'=>$due,'amount'=>(int) $loan['amount'],'left'=>$left];
         }
         $loanCards[] = ['number'=>$loanIndex+1,'loan'=>$loan,'balance'=>$balance,'installments'=>$installments];
+        $loanNumbers[$loan['id']] = $loanIndex + 1;
     }
 }
 $shortDate = static function (?string $value): string {
@@ -265,6 +317,10 @@ h3{font-size:16px;line-height:1.3;margin-bottom:0}
 .intro{margin-bottom:22px}
 .intro p:last-child,.section-subtitle,.hint{color:var(--muted)}
 .intro p:last-child{margin-bottom:0}
+.portal-nav{display:flex;gap:9px;overflow-x:auto;padding:2px 0 8px;margin:0 0 20px}
+.portal-nav a{flex:none;padding:10px 15px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);font-size:13px;font-weight:750;text-decoration:none;white-space:nowrap}
+.portal-nav a[aria-current=page]{background:var(--green);border-color:var(--green);color:#fff}
+.portal-nav a:focus-visible,.proof-link:focus-visible{outline:3px solid #80d5bc;outline-offset:2px}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:30px}
 .stat{background:#fff;border:1px solid var(--line);border-radius:17px;padding:18px 20px;box-shadow:0 5px 18px rgba(24,68,58,.035)}
 .stat::before{content:"";display:block;width:30px;height:4px;border-radius:5px;background:#80d5bc;margin-bottom:14px}
@@ -314,6 +370,15 @@ input[type=file]::file-selector-button{border:0;border-radius:7px;background:#e3
 .proof-list li:first-child{border-top:0}
 .proof-list strong{font-size:14px}
 .proof-list small{display:block;color:var(--muted);font-size:12px}
+.proof-list .proof-side{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
+.proof-link{display:inline-block;color:var(--green-dark);font-size:13px;font-weight:750;text-decoration:underline}
+.received-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+.received-card{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#fff}
+.received-card img{display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#f7faf9}
+.received-info{padding:14px}
+.received-info h3{margin-bottom:5px}
+.received-info p{font-size:13px;color:var(--muted);margin:0 0 10px}
+.received-actions{display:flex;gap:14px}
 .empty{padding:14px;border-radius:11px;background:#f7faf9;color:var(--muted);font-size:13px}
 .login-wrap{max-width:430px;margin:9vh auto 0}
 .login-wrap .panel{padding:28px}
@@ -349,10 +414,12 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <h1>Hola, <?= $escape($friend['person']) ?></h1>
   <p>Revisa tus cuotas y envía tus comprobantes de pago.</p>
 </div>
-<?php if (($_GET['enviado'] ?? '') === 'auto'): ?><p class="alert alert-success" role="status">Tu captura pasó la revisión automática y registramos el abono. Revisa el saldo actualizado.</p>
-<?php elseif (($_GET['enviado'] ?? '') === 'revision'): ?><p class="alert alert-success" role="status">Recibimos tu captura. La revisión automática no terminó; la revisaremos manualmente.</p>
-<?php elseif (isset($_GET['enviado'])): ?><p class="alert alert-success" role="status">Recibimos tu captura. Está pendiente de revisión.</p><?php endif; ?>
-<?php if ($message): ?><p class="alert alert-error" role="alert"><?= $escape($message) ?></p><?php endif; ?>
+<nav class="portal-nav" aria-label="Secciones de tu cuenta">
+  <a href="cliente.php?seccion=panel" <?= $section === 'panel' ? 'aria-current="page"' : '' ?>>Panel principal</a>
+  <a href="cliente.php?seccion=enviados" <?= $section === 'enviados' ? 'aria-current="page"' : '' ?>>Comprobantes enviados</a>
+  <a href="cliente.php?seccion=recibidos" <?= $section === 'recibidos' ? 'aria-current="page"' : '' ?>>Comprobantes recibidos</a>
+</nav>
+<?php if ($section === 'panel'): ?>
 <div class="stats" aria-label="Resumen de tus préstamos">
   <div class="stat"><span class="stat-label">Deuda pendiente</span><strong><?= $money((int) $totalBalance) ?></strong></div>
   <div class="stat"><span class="stat-label">Vencimiento más cercano</span><strong><?= $escape($shortDate($nextDue)) ?></strong></div>
@@ -381,11 +448,16 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <?php endforeach; ?>
   </div>
 </section>
+<?php elseif ($section === 'enviados'): ?>
+<?php if (($_GET['enviado'] ?? '') === 'auto'): ?><p class="alert alert-success" role="status">Tu captura pasó la revisión automática y registramos el abono. Revisa el saldo actualizado.</p>
+<?php elseif (($_GET['enviado'] ?? '') === 'revision'): ?><p class="alert alert-success" role="status">Recibimos tu captura. La revisión automática no terminó; la revisaremos manualmente.</p>
+<?php elseif (isset($_GET['enviado'])): ?><p class="alert alert-success" role="status">Recibimos tu captura. Está pendiente de revisión.</p><?php endif; ?>
+<?php if ($message): ?><p class="alert alert-error" role="alert"><?= $escape($message) ?></p><?php endif; ?>
 <section class="panel" aria-labelledby="upload-title">
   <p class="eyebrow">Pagos</p>
   <h2 id="upload-title">Enviar comprobante de Yape o Plin</h2>
   <p class="section-subtitle">Indica el préstamo y el monto. Al adjuntar la captura, se analizará y enviará automáticamente.</p>
-  <form method="post" enctype="multipart/form-data" data-yape-upload>
+  <form method="post" action="cliente.php?seccion=enviados" enctype="multipart/form-data" data-yape-upload>
     <input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>">
     <input type="hidden" name="upload" value="1">
     <div class="fields">
@@ -413,10 +485,31 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <ul class="proof-list">
     <?php foreach ($proofs as $proof): ?>
     <?php $status = (string) $proof['estado']; $statusClass = in_array($status, ['verificado','auto_ia'], true) ? 'badge-approved' : ($status === 'rechazado' ? 'badge-rejected' : 'badge-pending'); ?>
-    <li><div><strong><?= $money((int) $proof['monto_centimos']) ?></strong><small><?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></small></div><span class="badge <?= $statusClass ?>"><?= $escape($status === 'auto_ia' ? 'Registrado por IA' : ucfirst($status)) ?></span></li>
+    <li><div><strong><?= $money((int) $proof['monto_centimos']) ?></strong><small><?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></small></div><div class="proof-side"><span class="badge <?= $statusClass ?>"><?= $escape($status === 'auto_ia' ? 'Registrado por IA' : ucfirst($status)) ?></span><a class="proof-link" href="cliente.php?imagen_enviada=<?= (int) $proof['id'] ?>" target="_blank" rel="noopener noreferrer">Ver captura</a><a class="proof-link" href="cliente.php?imagen_enviada=<?= (int) $proof['id'] ?>&amp;descargar=1">Descargar</a></div></li>
     <?php endforeach; ?>
   </ul>
 </section>
+<?php else: ?>
+<section class="panel" aria-labelledby="received-title">
+  <h2 id="received-title">Comprobantes recibidos</h2>
+  <p class="section-subtitle">Capturas de Yape o Plin asociadas al dinero entregado en tus préstamos.</p>
+  <?php if ($receivedUnavailable): ?><p class="empty">Los comprobantes recibidos todavía no están disponibles.</p>
+  <?php elseif (!$receivedProofs): ?><p class="empty">Todavía no hay comprobantes de desembolso para tus préstamos.</p>
+  <?php else: ?><div class="received-grid">
+    <?php foreach ($receivedProofs as $proof): ?>
+    <?php $imageUrl = 'cliente.php?imagen_recibida='.(int) $proof['id']; ?>
+    <article class="received-card">
+      <a href="<?= $escape($imageUrl) ?>" target="_blank" rel="noopener noreferrer" aria-label="Ver comprobante del préstamo <?= (int) ($loanNumbers[$proof['prestamo_id']] ?? 0) ?>"><img src="<?= $escape($imageUrl) ?>" alt="Comprobante de <?= $escape(ucfirst((string) $proof['medio'])) ?> del préstamo <?= (int) ($loanNumbers[$proof['prestamo_id']] ?? 0) ?>" loading="lazy"></a>
+      <div class="received-info">
+        <h3>Préstamo <?= (int) ($loanNumbers[$proof['prestamo_id']] ?? 0) ?> · <?= $escape(ucfirst((string) $proof['medio'])) ?></h3>
+        <p><?= $money((int) $proof['monto_centimos']) ?> · <?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></p>
+        <div class="received-actions"><a class="proof-link" href="<?= $escape($imageUrl) ?>" target="_blank" rel="noopener noreferrer">Ver captura</a><a class="proof-link" href="<?= $escape($imageUrl) ?>&amp;descargar=1">Descargar</a></div>
+      </div>
+    </article>
+    <?php endforeach; ?>
+  </div><?php endif; ?>
+</section>
+<?php endif; ?>
 <?php endif; ?>
 <footer>Tus datos y comprobantes son privados.</footer>
 </main><script src="cliente-upload.js" defer></script></body></html>
