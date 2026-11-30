@@ -57,3 +57,20 @@ CREATE TABLE IF NOT EXISTS comprobantes_desembolso (
   INDEX por_creado (creado)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+CREATE TABLE IF NOT EXISTS solicitudes_prestamo (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  dni CHAR(8) NOT NULL,
+  nombre_cliente VARCHAR(100) NOT NULL,
+  tipo VARCHAR(16) NOT NULL,
+  frecuencia VARCHAR(8) NULL,
+  prestamo_id VARCHAR(191) NULL,
+  monto_centimos BIGINT UNSIGNED NOT NULL,
+  saldo_descontar_centimos BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  diferencia_centimos BIGINT UNSIGNED NOT NULL,
+  estado VARCHAR(16) NOT NULL DEFAULT 'pendiente',
+  creado DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  revisado DATETIME NULL,
+  INDEX por_cliente (dni, creado),
+  INDEX por_estado (estado, creado)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+

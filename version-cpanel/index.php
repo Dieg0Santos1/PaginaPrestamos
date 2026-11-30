@@ -81,6 +81,31 @@ try {
             http_response_code(409);
             exit;
         }
+        if (empty($request->restore)) {
+            $oldSnapshotForLimit = json_decode($previous['datos'], false, 512, JSON_THROW_ON_ERROR);
+            $activeCounts = static function (array $loans): array {
+                $counts = [];
+                foreach ($loans as $loan) {
+                    $person = $loan->person ?? null;
+                    if (!is_string($person) || !is_int($loan->amount ?? null) || !is_int($loan->count ?? null)) continue;
+                    $paid = 0;
+                    foreach ($loan->payments ?? [] as $payment) $paid += (int) ($payment->amount ?? 0);
+                    if ($loan->amount * $loan->count > $paid) $counts[$person] = ($counts[$person] ?? 0) + 1;
+                }
+                return $counts;
+            };
+            $before = $activeCounts($oldSnapshotForLimit->loans ?? []);
+            $after = $activeCounts($request->data->loans);
+            foreach ($after as $person => $count) {
+                if ($count > 2 && $count > ($before[$person] ?? 0)) {
+                    $db->rollBack();
+                    http_response_code(409);
+                    header('Content-Type: application/json; charset=utf-8');
+                    echo json_encode(['error'=>'El cliente ya tiene dos préstamos activos.']);
+                    exit;
+                }
+            }
+        }
         $accessChange = $request->client_access ?? null;
         if ($accessChange !== null) {
             $fields = ['dni', 'person', 'previous_dni', 'previous_person', 'password'];

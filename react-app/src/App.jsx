@@ -3,7 +3,7 @@ import {cash, cents, dateFormat, download, due, installmentWithInterest, install
 
 const empty = {loans:[], friends:[]};
 const key = 'mis-prestamos-v1';
-const routes = [['panel','Panel principal'],['clientes','Clientes'],['nuevo','Préstamos'],['calendario','Calendario'],['pagos','Pagos'],['comprobantes','Comprobantes'],['morosidad','Morosidad'],['reportes','Reportes'],['respaldo','Respaldo']];
+const routes = [['panel','Panel principal'],['clientes','Clientes'],['nuevo','Préstamos'],['calendario','Calendario'],['pagos','Pagos'],['comprobantes','Comprobantes'],['solicitudes','Solicitudes'],['morosidad','Morosidad'],['reportes','Reportes'],['respaldo','Respaldo']];
 const frequencyNames = {week:'Semanal',fortnight:'Quincenal',month:'Mensual'};
 const monthNames = ['ene','feb','mar','abr','may','jun','jul','ago','sep','oct','nov','dic'];
 const chartNumber = value => new Intl.NumberFormat('es-PE',{maximumFractionDigits:2}).format(value / 100);
@@ -142,6 +142,9 @@ export default function App() {
   const [editingPayment,setEditingPayment] = useState(null);
   const [scheduleFilter,setScheduleFilter] = useState('today');
   const [proofs,setProofs] = useState([]);
+  const [loanRequests,setLoanRequests] = useState(null);
+  const [loanRequestsError,setLoanRequestsError] = useState('');
+  const [reviewingRequestId,setReviewingRequestId] = useState(null);
   const [analyzingProofId,setAnalyzingProofId] = useState(null);
   const [proofConfirm,setProofConfirm] = useState(null);
 
@@ -169,6 +172,17 @@ export default function App() {
       .catch(() => flash('No se pudieron cargar los comprobantes.'));
   },[route,server]);
   useEffect(() => {
+    if (!server || route!=='solicitudes') return;
+    let active=true;
+    setLoanRequests(null);
+    setLoanRequestsError('');
+    fetch('clientes-admin.php?action=loan-requests')
+      .then(async response => {if (!response.ok) throw new Error(); return response.json();})
+      .then(rows => {if (active) setLoanRequests(rows);})
+      .catch(() => {if (active) setLoanRequestsError('No se pudieron cargar las solicitudes. Comprueba la tabla y su columna frecuencia.');});
+    return () => {active=false;};
+  },[route,server]);
+  useEffect(() => {
     if (!server || route!=='clientes') return;
     fetch('clientes-admin.php?action=access-list')
       .then(response => { if (!response.ok) throw new Error(); return response.json(); })
@@ -187,6 +201,22 @@ export default function App() {
     clearTimeout(noticeTimer.current);
     setNotice(message);
     if (message) noticeTimer.current = setTimeout(() => setNotice(''),5000);
+  }
+  async function reviewLoanRequest(request,status) {
+    if (status==='atendida' && !confirm('¿Ya registraste y verificaste la operación en el sistema? Marcar la solicitud no modifica préstamos ni caja.')) return;
+    if (status==='rechazada' && !confirm('¿Rechazar esta solicitud?')) return;
+    setReviewingRequestId(Number(request.id));
+    try {
+      const response=await fetch('clientes-admin.php?action=review-loan-request',{
+        method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':server.token},
+        body:JSON.stringify({id:Number(request.id),estado:status}),
+      });
+      const result=await response.json();
+      if (!response.ok) throw new Error(result.error||'No se pudo actualizar la solicitud.');
+      setLoanRequests(items=>items.map(item=>item.id===request.id?{...item,estado:status}:item));
+      flash(status==='atendida'?'Solicitud marcada como gestionada.':'Solicitud rechazada.');
+    } catch (error) {flash(error.message);}
+    finally {setReviewingRequestId(null);}
   }
   async function reviewProof(proof,status) {
     try {
@@ -353,6 +383,7 @@ export default function App() {
     if (loanVoucherError) return flash('Vuelve a adjuntar el comprobante o quítalo antes de guardar.');
     if (loanVoucher && (editing || type!=='new' || loanVoucher.monto_centimos!==entered)) return flash('El comprobante debe coincidir con el monto prestado. Adjunta uno nuevo.');
     if (!friends.some(friend => friend.person===person)) return flash('Selecciona un cliente registrado.');
+    if (!editing && loans.filter(loan => loan.person===person && remaining(loan)>0).length>=2) return flash('Este cliente ya tiene dos préstamos activos. Cancela uno antes de registrar otro.');
     if (!Number.isSafeInteger(amount)||amount<1||amount>10000000000) return flash('El monto por cuota debe estar dentro del rango permitido.');
     if (issued && editing?.payments.some(payment => payment.date < issued)) return flash('La fecha de desembolso debe ser igual o anterior a los abonos.');
     if (issued && loanForm.first < issued) return flash('La primera cuota debe vencer en la fecha de desembolso o después.');
@@ -474,7 +505,7 @@ export default function App() {
 
   return <div className={`app-shell${menuOpen?'':' menu-collapsed'}`}>
     {isMobile&&menuOpen&&<div className="menu-backdrop" onClick={()=>setMenuOpen(false)} aria-hidden="true" />}
-    <aside id="main-menu" inert={!menuOpen} aria-label="Menú principal"><div className="brand"><span className="brand-mark">S/</span><span>Mis préstamos</span></div><nav>{routes.map(([id,label])=><a key={id} href={'#'+id} aria-current={route===id?'page':undefined} onClick={()=>{if(isMobile)setMenuOpen(false);}}>{label}</a>)}</nav>
+    <aside id="main-menu" inert={!menuOpen} aria-label="Menú principal"><div className="brand"><span className="brand-mark">S/</span><span>Mis préstamos</span></div><nav>{routes.filter(([id])=>server||id!=='solicitudes').map(([id,label])=><a key={id} href={'#'+id} aria-current={route===id?'page':undefined} onClick={()=>{if(isMobile)setMenuOpen(false);}}>{label}</a>)}</nav>
       {server&&<form method="post"><input type="hidden" name="token" value={server.token}/><button name="logout" value="1">Cerrar sesión</button></form>}</aside>
     <main><header><div className="page-heading"><button className="menu-toggle" type="button" onClick={()=>setMenuOpen(open=>!open)} aria-label={menuOpen?'Ocultar menú':'Mostrar menú'} aria-controls="main-menu" aria-expanded={menuOpen}><span aria-hidden="true">☰</span></button><h1 className={route==='panel'?'panel-title':''}>{routes.find(([id])=>id===route)?.[1]??'Panel principal'}</h1></div><time dateTime={current}>{new Intl.DateTimeFormat('es-PE',{dateStyle:'long',timeZone:'America/Lima'}).format(new Date())}</time></header>
       {notice&&<p className="notice" role="status">{notice}</p>}
@@ -543,6 +574,19 @@ export default function App() {
               <a key={proof.id} href={`clientes-admin.php?action=image&id=${encodeURIComponent(proof.id)}`} target="_blank" rel="noopener noreferrer">Ver captura</a>,
               proof.estado==='pendiente'?<div className="buttons" key={proof.id}><button disabled={analyzingProofId===Number(proof.id)||saving} onClick={()=>analyzeProof(proof)}>{analyzingProofId===Number(proof.id)?'Analizando…':'Analizar voucher'}</button><button className="secondary" disabled={saving} onClick={()=>openProofConfirm(proof)}>Registrar manualmente</button><button className="danger-soft" disabled={saving} onClick={()=>reviewProof(proof,'rechazado')}>Rechazar</button></div>:'—'];
           })} emptyText="Todavía no hay capturas recibidas."/>
+      </section>}
+      {route==='solicitudes'&&<section><h2>Solicitudes de préstamos</h2><p className="muted">Comprueba el saldo actual y acuerda las condiciones con el cliente. Para refinanciar, registra la cancelación del préstamo anterior y el nuevo préstamo antes de marcar la solicitud como gestionada.</p>
+        {!server?<p>Las solicitudes están disponibles en la versión del servidor.</p>:loanRequestsError?<p role="alert">{loanRequestsError}</p>:loanRequests===null?<p role="status">Cargando solicitudes…</p>:loanRequests.length===0?<p>No hay solicitudes registradas.</p>:<div className="loan-request-list">{loanRequests.map(request=>{
+          const loan=loans.find(item=>item.id===request.prestamo_id);
+          return <article key={request.id} className="loan-request-card">
+            <div className="section-head"><h3>{request.nombre_cliente} · {request.tipo==='nuevo'?'Nuevo préstamo':'Refinanciamiento'}</h3><strong>{request.estado==='pendiente'?'Pendiente':request.estado==='atendida'?'Gestionada':'Rechazada'}</strong></div>
+            <p className="muted">DNI {request.dni} · {request.creado?.slice(0,10).split('-').reverse().join('/')} · {request.creado?.slice(11,16)}</p>
+            <div className="loan-request-details"><span>Monto solicitado: <strong>{money(Number(request.monto_centimos))}</strong></span><span>Tipo de pago: <strong>{request.frecuencia==='week'?'Semanal':request.frecuencia==='month'?'Mensual':'No indicado'}</strong></span>
+              {request.tipo==='refinanciar'&&<><span>Saldo al solicitar: <strong>{money(Number(request.saldo_descontar_centimos))}</strong></span><span>Diferencia estimada: <strong>{money(Number(request.diferencia_centimos))}</strong></span><span>Préstamo: <strong>{loan?`N.º ${loans.indexOf(loan)+1}`:request.prestamo_id}</strong></span>{loan&&<span>Saldo actual: <strong>{money(remaining(loan))}</strong></span>}</>}
+            </div>
+            {request.estado==='pendiente'&&<div className="buttons loan-request-actions"><button type="button" disabled={reviewingRequestId===Number(request.id)} onClick={()=>reviewLoanRequest(request,'atendida')}>Marcar como gestionada</button><button type="button" className="danger-soft" disabled={reviewingRequestId===Number(request.id)} onClick={()=>reviewLoanRequest(request,'rechazada')}>Rechazar</button></div>}
+          </article>;
+        })}</div>}
       </section>}
       {route==='morosidad'&&<section><h2>Morosidad</h2><p>Saldo vencido <strong>{money(sum(overdue,item=>item.left))}</strong></p><Table headers={['Cliente','Cuotas vencidas','Vencimiento más antiguo','Saldo vencido']} rows={[...overdue.reduce((groups,item)=>{const group=groups.get(item.loan.person)??{count:0,total:0,first:item.date};group.count++;group.total+=item.left;groups.set(item.loan.person,group);return groups;},new Map())].map(([person,group])=>[person,group.count,dateFormat(group.first),money(group.total)])} emptyText="No hay cuotas vencidas."/></section>}
       {route==='reportes'&&<section className="loan-list" aria-label="Detalle de préstamos">

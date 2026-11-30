@@ -128,3 +128,10 @@
 .voucher-confirm{display:flex;align-items:flex-start;gap:9px}
 .voucher-confirm input{width:auto;margin:4px 0 0}
 @media(max-width:700px){.voucher-grid{grid-template-columns:1fr}.voucher-image{max-height:350px}}
+.loan-request-list{display:grid;gap:12px;margin-top:18px}
+.loan-request-card{margin:0;background:#f8fbfb}
+.loan-request-card h3{margin:0}
+.loan-request-card>.muted{margin:8px 0 14px}
+.loan-request-details{display:flex;flex-wrap:wrap;gap:8px 22px}
+.loan-request-details span{display:inline-block}
+.loan-request-actions{margin-top:18px}

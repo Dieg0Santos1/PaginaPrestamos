@@ -23,7 +23,7 @@ Esta opción depende de que tu proveedor tenga habilitada la función Git Versio
 
 1. En `PaginaPrestamos/react-app`, ejecuta `npm.cmd run build`. Esto genera `../version-cpanel/react-dist/manifest.json` y los archivos de `react-dist/assets/`. La compilación elimina el HTML de Vite para que la entrada pública siga siendo `index.php`.
 2. En cPanel, comprueba que el subdominio `prestamos.dadtvplay.com` tiene raíz propia en `public_html/prestamos` y HTTPS activo.
-3. En esa raíz, reemplaza `index.php` y sube `cliente.php`, `cliente-upload.js`, `clientes-admin.php`, `prestamos-yape-service.php` y la carpeta **`react-dist` completa**. La estructura debe ser:
+3. En esa raíz, reemplaza `index.php` y sube `cliente.php`, `cliente-upload.js`, `clientes-admin.php`, `solicitudes.php`, `prestamos-yape-service.php` y la carpeta **`react-dist` completa**. La estructura debe ser:
 
    Si usas un ZIP para esta versión, comprueba que incluya también `prestamos-yape-service.php` antes de extraerlo.
 
@@ -35,6 +35,7 @@ Esta opción depende de que tu proveedor tenga habilitada la función Git Versio
        ├── cliente.php
        ├── cliente-upload.js
        ├── clientes-admin.php
+       ├── solicitudes.php
        ├── prestamos-yape-service.php
        └── react-dist/
            ├── manifest.json
@@ -47,9 +48,19 @@ Esta opción depende de que tu proveedor tenga habilitada la función Git Versio
 5. Si todavía no existe la tabla, importa `base.sql` en la base mediante phpMyAdmin. El usuario MySQL necesita `SELECT`, `UPDATE` e `INSERT` para el funcionamiento normal con avisos automáticos.
 6. Abre `https://prestamos.dadtvplay.com/`, inicia sesión y recarga con Ctrl + F5. Los registros que ya están en MySQL se muestran sin volver a importar el respaldo.
 
-Al actualizar la interfaz, repite la compilación y reemplaza `index.php`, `cliente.php`, `cliente-upload.js`, `clientes-admin.php` y `react-dist`. No importes de nuevo un respaldo a menos que quieras reemplazar el registro compartido. El código fuente `react-app`, `node_modules` y el JSON de respaldo no se suben a la carpeta pública.
+Al actualizar la interfaz, repite la compilación y reemplaza `index.php`, `cliente.php`, `cliente-upload.js`, `clientes-admin.php`, `solicitudes.php` y `react-dist`. No importes de nuevo un respaldo a menos que quieras reemplazar el registro compartido. El código fuente `react-app`, `node_modules` y el JSON de respaldo no se suben a la carpeta pública.
 
 ## Portal de clientes y capturas de Yape o Plin
+
+### Solicitudes de préstamos desde el portal
+
+Antes de publicar esta función, crea la tabla `solicitudes_prestamo` con la sentencia de `base.sql` si aún no existe. Si ya existe, ejecuta **una sola vez** `migracion-solicitudes-frecuencia.sql` en phpMyAdmin para añadir la columna `frecuencia`; las solicitudes antiguas mostrarán «Frecuencia no indicada». No vuelvas a importar los datos de respaldo. El usuario MySQL necesita `SELECT`, `INSERT` y `UPDATE` sobre esta tabla.
+
+En `cliente.php`, el cliente puede solicitar un préstamo nuevo si tiene menos de dos préstamos con saldo pendiente, o pedir refinanciar uno de sus préstamos activos. En ambos casos elige pago semanal o mensual. El refinanciamiento muestra el saldo a descontar y la diferencia estimada: monto nuevo solicitado menos saldo pendiente del préstamo elegido. Las solicitudes se guardan para revisión y no modifican automáticamente los préstamos ni la caja.
+
+En el menú lateral del panel de administración aparece **Solicitudes**. Allí puedes consultar, rechazar o marcar como gestionada una solicitud sin salir del panel. Para concretar un refinanciamiento, verifica el saldo actual, registra el abono que cancela el préstamo anterior y crea el nuevo préstamo con el monto acordado; solo después marca la solicitud como gestionada. El límite de dos préstamos activos también se comprueba al registrar un préstamo desde el administrador. La antigua dirección `solicitudes.php` redirige a esta pestaña.
+
+Publica `cliente.php`, `cliente-upload.js`, `index.php`, `clientes-admin.php`, `solicitudes.php` y `react-dist` completa. Mantén `prestamos-config.php` fuera de la carpeta pública.
 
 1. Si las tablas del portal aún no existen, importa `base.sql` en phpMyAdmin. Si ya existen, **no hay que cambiar la estructura de la base de datos**. El usuario de MySQL necesita `SELECT`, `INSERT`, `UPDATE` y `DELETE` sobre `cliente_accesos`, y `SELECT`, `INSERT` y `UPDATE` sobre `comprobantes_yape`. Comprueba que PHP tiene la extensión `fileinfo` y que los límites de subida permiten archivos de hasta 4 MB.
 2. Sube `cliente.php`, `cliente-upload.js` y `clientes-admin.php` junto a `index.php` en la raíz del subdominio. La carpeta `react-dist` debe contener la compilación nueva. Los comprobantes se almacenan en MySQL, no en una carpeta pública.

@@ -53,6 +53,14 @@ try {
         echo json_encode($rows, JSON_THROW_ON_ERROR);
         exit;
     }
+    if ($action === 'loan-requests' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+        $rows = $db->query("SELECT id, dni, nombre_cliente, tipo, frecuencia, prestamo_id, monto_centimos,
+            saldo_descontar_centimos, diferencia_centimos, estado, creado, revisado
+            FROM solicitudes_prestamo ORDER BY (estado = 'pendiente') DESC, creado DESC, id DESC LIMIT 300")
+            ->fetchAll(PDO::FETCH_ASSOC);
+        echo json_encode($rows, JSON_THROW_ON_ERROR);
+        exit;
+    }
     if ($action === 'access-list' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $key = hash_hkdf('sha256', (string) $config['password'], 32, 'prestamos-client-access-v1');
         $accounts = array_fill_keys($db->query('SELECT dni FROM cliente_accesos')->fetchAll(PDO::FETCH_COLUMN), null);
@@ -290,6 +298,25 @@ try {
             WHERE id=? AND estado='pendiente'");
         $statement->execute([$status, $id]);
         if ($statement->rowCount() !== 1) { http_response_code(409); exit; }
+        echo json_encode(['ok'=>true]);
+        exit;
+    }
+    if ($action === 'review-loan-request') {
+        $id = filter_var($input['id'] ?? null, FILTER_VALIDATE_INT);
+        $status = $input['estado'] ?? '';
+        if (!$id || !in_array($status, ['atendida', 'rechazada'], true)) {
+            http_response_code(400);
+            echo json_encode(['error'=>'Solicitud inválida.']);
+            exit;
+        }
+        $statement = $db->prepare("UPDATE solicitudes_prestamo SET estado=?, revisado=NOW()
+            WHERE id=? AND estado='pendiente'");
+        $statement->execute([$status, $id]);
+        if ($statement->rowCount() !== 1) {
+            http_response_code(409);
+            echo json_encode(['error'=>'La solicitud ya fue revisada. Actualiza la lista.']);
+            exit;
+        }
         echo json_encode(['ok'=>true]);
         exit;
     }

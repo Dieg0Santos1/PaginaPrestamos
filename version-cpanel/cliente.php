@@ -215,12 +215,79 @@ try {
                                     $automaticReviewFailed = true;
                                 }
                             }
-                            header('Location: cliente.php?seccion=enviados&enviado='.($registeredAutomatically ? 'auto' : ($automaticReviewFailed ? 'revision' : '1')), true, 303);
+                            header('Location: cliente.php?seccion=panel&enviado='.($registeredAutomatically ? 'auto' : ($automaticReviewFailed ? 'revision' : '1')), true, 303);
                             exit;
                         }
                     }
                 }
             }
+        }
+    }
+    if ($authenticated && $post && isset($_POST['request_loan'])) {
+        $kind = $_POST['request_type'] ?? '';
+        $frequency = $_POST['request_frequency'] ?? '';
+        $amount = $_POST['requested_amount'] ?? '';
+        $loanId = $_POST['refinance_loan'] ?? '';
+        $cents = is_string($amount) && preg_match('/^\d{1,8}(?:\.\d{1,2})?$/D', $amount)
+            ? (int) round((float) $amount * 100) : 0;
+        if (!in_array($kind, ['nuevo', 'refinanciar'], true)
+            || !in_array($frequency, ['week', 'month'], true) || $cents < 1 || !is_string($loanId)) {
+            $message = 'Indica un monto válido y elige pago semanal o mensual.';
+        } else {
+            $db->beginTransaction();
+            $row = $db->query('SELECT datos FROM registro WHERE id=1 FOR UPDATE')->fetch(PDO::FETCH_ASSOC);
+            $current = json_decode($row['datos'] ?? '{}', true, 512, JSON_THROW_ON_ERROR);
+            $currentFriends = array_values(array_filter($current['friends'] ?? [],
+                static fn ($item) => ($item['dni'] ?? '') === $dni && ($item['person'] ?? '') === $friend['person']));
+            $currentLoans = array_values(array_filter($current['loans'] ?? [],
+                static fn ($item) => ($item['person'] ?? '') === $friend['person']));
+            if (count($currentFriends) !== 1) {
+                $message = 'No se pudo confirmar tu cuenta. Vuelve a entrar.';
+            }
+            $active = [];
+            foreach ($currentLoans as $item) {
+                $paid = array_sum(array_map(static fn ($payment) => (int) ($payment['amount'] ?? 0), $item['payments'] ?? []));
+                $balance = max(0, (int) ($item['amount'] ?? 0) * (int) ($item['count'] ?? 0) - $paid);
+                if ($balance > 0) $active[(string) ($item['id'] ?? '')] = $balance;
+            }
+            $deduction = 0;
+            if ($kind === 'nuevo' && count($active) >= 2) {
+                $message = 'Ya tienes dos préstamos activos. Primero cancela uno para solicitar otro.';
+            } elseif ($kind === 'refinanciar') {
+                $deduction = $active[$loanId] ?? 0;
+                if ($deduction < 1) $message = 'Selecciona un préstamo con saldo pendiente.';
+                elseif ($cents <= $deduction) $message = 'El monto solicitado debe ser mayor al saldo que se descontará.';
+            }
+            if ($message === '') {
+                $pending = $db->prepare("SELECT id FROM solicitudes_prestamo WHERE dni=? AND tipo=? AND estado='pendiente' LIMIT 1");
+                $pending->execute([$dni, $kind]);
+                if ($pending->fetchColumn()) $message = 'Ya tienes una solicitud de este tipo pendiente de revisión.';
+            }
+            if ($message === '') {
+                $insert = $db->prepare('INSERT INTO solicitudes_prestamo
+                    (dni, nombre_cliente, tipo, frecuencia, prestamo_id, monto_centimos, saldo_descontar_centimos, diferencia_centimos)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+                $insert->execute([$dni, $friend['person'], $kind, $frequency,
+                    $kind === 'refinanciar' ? $loanId : null, $cents, $deduction, $cents - $deduction]);
+                $db->commit();
+                header('Location: cliente.php?seccion=panel&solicitud=recibida', true, 303);
+                exit;
+            }
+            $db->rollBack();
+        }
+    }
+    $loanRequests = [];
+    $requestsUnavailable = false;
+    if ($authenticated && $section === 'panel') {
+        try {
+            $query = $db->prepare('SELECT id, tipo, frecuencia, monto_centimos, saldo_descontar_centimos,
+                diferencia_centimos, estado, creado FROM solicitudes_prestamo
+                WHERE dni=? ORDER BY creado DESC, id DESC LIMIT 10');
+            $query->execute([$dni]);
+            $loanRequests = $query->fetchAll(PDO::FETCH_ASSOC);
+        } catch (PDOException $error) {
+            if (!in_array($error->errorInfo[1] ?? null, [1054, 1146], true)) throw $error;
+            $requestsUnavailable = true;
         }
     }
     $proofs = [];
@@ -252,8 +319,8 @@ try {
     exit('El portal no está disponible en este momento.');
 }
 $loanCards = [];
-$loanNumbers = [];
 $totalBalance = 0;
+$activeLoanCards = [];
 $nextDue = null;
 $today = (new DateTimeImmutable('now', new DateTimeZone('America/Lima')))->format('Y-m-d');
 if ($authenticated) {
@@ -279,7 +346,7 @@ if ($authenticated) {
             $installments[] = ['number'=>$i+1,'date'=>$due,'amount'=>(int) $loan['amount'],'left'=>$left];
         }
         $loanCards[] = ['number'=>$loanIndex+1,'loan'=>$loan,'balance'=>$balance,'installments'=>$installments];
-        $loanNumbers[$loan['id']] = $loanIndex + 1;
+        if ($balance > 0) $activeLoanCards[] = ['number'=>$loanIndex+1,'loan'=>$loan,'balance'=>$balance];
     }
 }
 $shortDate = static function (?string $value): string {
@@ -307,8 +374,24 @@ main{width:min(100%,900px);margin:auto;padding:28px 20px 48px}
 .topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:28px}
 .brand{display:flex;align-items:center;gap:10px;font-weight:800;letter-spacing:-.025em}
 .brand-mark{display:grid;place-items:center;width:37px;height:37px;border-radius:12px;background:var(--green);color:white;font-size:21px}
-.logout{border:1px solid #cfe2dc;background:#fff;color:var(--green-dark);padding:9px 16px;border-radius:10px;font-weight:700}
-.logout:hover{background:#f3faf7}
+.client-signed-in main{width:calc(100% - 260px);max-width:1250px;margin:0 0 0 260px;padding:28px clamp(20px,3vw,42px) 48px;transition:margin-left .2s ease,width .2s ease}
+.client-sidebar{position:fixed;inset:0 auto 0 0;z-index:40;display:flex;flex-direction:column;width:260px;padding:20px 14px;background:#132d38;color:#fff;transition:transform .2s ease}
+.sidebar-brand{display:flex;align-items:center;gap:14px;padding:0 6px 28px;font-size:20px;font-weight:800;line-height:1.2;letter-spacing:-.025em}
+.sidebar-brand .brand-mark{flex:none;width:48px;height:48px;background:#a8eadc;color:#123142}
+.sidebar-nav{display:grid;gap:6px}
+.sidebar-nav a{display:block;padding:13px 12px;border-radius:10px;color:#e7f4f2;font-size:15px;text-decoration:none}
+.sidebar-nav a:hover,.sidebar-nav a[aria-current=page]{background:#254b58;color:#fff}
+.sidebar-nav a[aria-current=page]{box-shadow:inset 4px 0 #80d5bc}
+.sidebar-logout{margin-top:auto}
+.sidebar-logout button{width:100%;border:0;border-radius:10px;padding:12px;background:#254b58;color:#fff;font-weight:750}
+.sidebar-logout button:hover{background:#346273}
+.menu-toggle{display:grid;place-items:center;flex:none;width:46px;height:46px;padding:0;border:0;border-radius:11px;background:#e2eeed;color:var(--ink);font-size:24px;line-height:1}
+.menu-toggle:hover{background:#d5e7e3}
+.topbar-current{margin-right:auto;font-size:18px;font-weight:750}
+.sidebar-overlay[hidden]{display:none}
+.client-signed-in.sidebar-collapsed .client-sidebar{transform:translateX(-100%)}
+.client-signed-in.sidebar-collapsed main{width:100%;margin-left:0}
+.menu-toggle:focus-visible,.sidebar-nav a:focus-visible,.sidebar-logout button:focus-visible{outline:3px solid #80d5bc;outline-offset:2px}
 .eyebrow{margin:0 0 4px;color:var(--green-dark);font-size:12px;font-weight:800;letter-spacing:.09em;text-transform:uppercase}
 h1,h2,h3,p{margin-top:0}
 h1{font-size:clamp(25px,5vw,34px);line-height:1.15;letter-spacing:-.04em;margin-bottom:8px}
@@ -317,10 +400,7 @@ h3{font-size:16px;line-height:1.3;margin-bottom:0}
 .intro{margin-bottom:22px}
 .intro p:last-child,.section-subtitle,.hint{color:var(--muted)}
 .intro p:last-child{margin-bottom:0}
-.portal-nav{display:flex;gap:9px;overflow-x:auto;padding:2px 0 8px;margin:0 0 20px}
-.portal-nav a{flex:none;padding:10px 15px;border:1px solid var(--line);border-radius:10px;background:#fff;color:var(--ink);font-size:13px;font-weight:750;text-decoration:none;white-space:nowrap}
-.portal-nav a[aria-current=page]{background:var(--green);border-color:var(--green);color:#fff}
-.portal-nav a:focus-visible,.proof-link:focus-visible{outline:3px solid #80d5bc;outline-offset:2px}
+.proof-link:focus-visible{outline:3px solid #80d5bc;outline-offset:2px}
 .stats{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-bottom:30px}
 .stat{background:#fff;border:1px solid var(--line);border-radius:17px;padding:18px 20px;box-shadow:0 5px 18px rgba(24,68,58,.035)}
 .stat::before{content:"";display:block;width:30px;height:4px;border-radius:5px;background:#80d5bc;margin-bottom:14px}
@@ -334,6 +414,18 @@ h3{font-size:16px;line-height:1.3;margin-bottom:0}
 .loan-card{overflow:hidden;margin-bottom:12px}
 .loan-grid .loan-card{margin-bottom:0;min-width:0}
 .loan-grid .loan-card:only-child{grid-column:1/-1}
+.request-panel{margin-top:20px}
+.request-actions{display:flex;flex-wrap:wrap;gap:10px;margin:16px 0}
+.request-actions button,.request-choice summary{display:inline-block;border:1px solid var(--green);border-radius:10px;padding:10px 15px;background:#fff;color:var(--green-dark);font-weight:750;cursor:pointer;list-style:none}
+.request-choice summary::-webkit-details-marker{display:none}
+.request-choice[open]{flex-basis:100%}
+.request-choice[open] summary{background:var(--green);color:#fff}
+.request-choice form{margin-top:16px}
+.request-actions button:disabled{opacity:.5;cursor:not-allowed}
+.request-note{padding:12px 14px;border-radius:10px;background:#eef7f4;color:var(--ink)}
+.request-history{margin:20px 0 0;padding-left:20px}
+.request-history li{margin-bottom:8px}
+.request-result{font-weight:750;color:var(--green-dark)}
 .loan-head{padding:18px 20px;display:flex;justify-content:space-between;gap:12px;align-items:start;background:#fbfefd}
 .loan-head p{color:var(--muted);font-size:13px;margin:4px 0 0}
 .loan-balance{text-align:right;white-space:nowrap}
@@ -372,26 +464,33 @@ input[type=file]::file-selector-button{border:0;border-radius:7px;background:#e3
 .proof-list small{display:block;color:var(--muted);font-size:12px}
 .proof-list .proof-side{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
 .proof-link{display:inline-block;color:var(--green-dark);font-size:13px;font-weight:750;text-decoration:underline}
-.received-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
-.received-card{border:1px solid var(--line);border-radius:14px;overflow:hidden;background:#fff}
-.received-card img{display:block;width:100%;aspect-ratio:4/3;object-fit:contain;background:#f7faf9}
-.received-info{padding:14px}
-.received-info h3{margin-bottom:5px}
-.received-info p{font-size:13px;color:var(--muted);margin:0 0 10px}
-.received-actions{display:flex;gap:14px}
 .empty{padding:14px;border-radius:11px;background:#f7faf9;color:var(--muted);font-size:13px}
 .login-wrap{max-width:430px;margin:9vh auto 0}
 .login-wrap .panel{padding:28px}
 .login-wrap .primary{margin-top:20px}
 footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
+@media(max-width:900px){.client-signed-in main,.client-signed-in.sidebar-collapsed main{width:100%;max-width:none;margin-left:0}.client-sidebar,.client-signed-in.sidebar-collapsed .client-sidebar{transform:translateX(-100%)}.client-signed-in.sidebar-open .client-sidebar{transform:translateX(0)}.sidebar-overlay:not([hidden]){position:fixed;inset:0;z-index:35;display:block;background:#0b243198}}
 @media(max-width:720px){.loan-grid{grid-template-columns:1fr}}
-@media(max-width:580px){main{padding:18px 12px 34px}.topbar{margin-bottom:25px}.stats{gap:8px;margin-bottom:26px}.stat{padding:14px}.stat::before{margin-bottom:10px}.loan-head{padding:16px}.installments{padding:0 16px}.panel{padding:18px}.fields{grid-template-columns:1fr;gap:0}.loan-balance strong{font-size:15px}}
+@media(max-width:580px){main,.client-signed-in main,.client-signed-in.sidebar-collapsed main{padding:18px 12px 34px}.topbar{margin-bottom:25px}.stats{gap:8px;margin-bottom:26px}.stat{padding:14px}.stat::before{margin-bottom:10px}.loan-head{padding:16px}.installments{padding:0 16px}.panel{padding:18px}.fields{grid-template-columns:1fr;gap:0}.loan-balance strong{font-size:15px}.topbar-current{font-size:16px}}
 </style>
 </head>
-<body><main>
+<body class="<?= $authenticated ? 'client-signed-in' : 'client-guest' ?>">
+<?php if ($authenticated): ?>
+<aside class="client-sidebar" id="client-sidebar" data-client-sidebar aria-label="Menú de clientes">
+  <div class="sidebar-brand"><span class="brand-mark" aria-hidden="true">S/</span><span>Mis préstamos</span></div>
+  <nav class="sidebar-nav" aria-label="Secciones de tu cuenta">
+    <a href="cliente.php?seccion=panel" <?= $section === 'panel' ? 'aria-current="page"' : '' ?>>Panel principal</a>
+    <a href="cliente.php?seccion=enviados" <?= $section === 'enviados' ? 'aria-current="page"' : '' ?>>Comprobantes enviados</a>
+    <a href="cliente.php?seccion=recibidos" <?= $section === 'recibidos' ? 'aria-current="page"' : '' ?>>Comprobantes recibidos</a>
+  </nav>
+  <form class="sidebar-logout" method="post"><input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>"><button name="logout" value="1">Salir</button></form>
+</aside>
+<div class="sidebar-overlay" data-sidebar-overlay hidden></div>
+<?php endif; ?>
+<main>
 <header class="topbar">
-  <div class="brand"><span class="brand-mark" aria-hidden="true">S/</span><span>Mis préstamos</span></div>
-  <?php if ($authenticated): ?><form method="post"><input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>"><button class="logout" name="logout" value="1">Salir</button></form><?php endif; ?>
+  <?php if ($authenticated): ?><button class="menu-toggle" type="button" data-sidebar-toggle aria-label="Mostrar u ocultar menú" aria-controls="client-sidebar" aria-expanded="true"><span aria-hidden="true">☰</span></button><span class="topbar-current"><?= $escape(['panel'=>'Panel principal','enviados'=>'Comprobantes enviados','recibidos'=>'Comprobantes recibidos'][$section]) ?></span>
+  <?php else: ?><div class="brand"><span class="brand-mark" aria-hidden="true">S/</span><span>Mis préstamos</span></div><?php endif; ?>
 </header>
 <?php if (!$authenticated): ?>
 <div class="login-wrap">
@@ -414,11 +513,6 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <h1>Hola, <?= $escape($friend['person']) ?></h1>
   <p>Revisa tus cuotas y envía tus comprobantes de pago.</p>
 </div>
-<nav class="portal-nav" aria-label="Secciones de tu cuenta">
-  <a href="cliente.php?seccion=panel" <?= $section === 'panel' ? 'aria-current="page"' : '' ?>>Panel principal</a>
-  <a href="cliente.php?seccion=enviados" <?= $section === 'enviados' ? 'aria-current="page"' : '' ?>>Comprobantes enviados</a>
-  <a href="cliente.php?seccion=recibidos" <?= $section === 'recibidos' ? 'aria-current="page"' : '' ?>>Comprobantes recibidos</a>
-</nav>
 <?php if ($section === 'panel'): ?>
 <div class="stats" aria-label="Resumen de tus préstamos">
   <div class="stat"><span class="stat-label">Deuda pendiente</span><strong><?= $money((int) $totalBalance) ?></strong></div>
@@ -448,16 +542,57 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <?php endforeach; ?>
   </div>
 </section>
-<?php elseif ($section === 'enviados'): ?>
+<section class="panel request-panel" aria-labelledby="request-title">
+  <h2 id="request-title">Solicitar un préstamo</h2>
+  <p class="section-subtitle">Puedes tener como máximo dos préstamos activos. Las solicitudes quedan pendientes de revisión.</p>
+  <?php if (($_GET['solicitud'] ?? '') === 'recibida'): ?><p class="alert alert-success" role="status">Recibimos tu solicitud. Revisaremos los datos antes de confirmar el préstamo.</p><?php endif; ?>
+  <?php if ($requestsUnavailable): ?><p class="alert alert-error" role="alert">Las solicitudes todavía no están disponibles. Contacta al administrador.</p><?php else: ?>
+  <?php if ($message && isset($_POST['request_loan'])): ?><p class="alert alert-error" role="alert"><?= $escape($message) ?></p><?php endif; ?>
+  <?php if (count($activeLoanCards) >= 2): ?><p class="hint">Tienes dos préstamos activos; podrás solicitar uno nuevo cuando canceles al menos uno.</p><?php endif; ?>
+  <div class="request-actions" aria-label="Tipo de solicitud">
+  <?php if (count($activeLoanCards) >= 2): ?><button type="button" disabled>Solicitar nuevo préstamo</button><?php else: ?>
+  <details class="request-choice" <?= ($_POST['request_type'] ?? '') === 'nuevo' ? 'open' : '' ?>><summary>Solicitar nuevo préstamo</summary>
+  <form method="post">
+    <input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>">
+    <input type="hidden" name="request_loan" value="1">
+    <input type="hidden" name="request_type" value="nuevo">
+    <label>Monto que deseas solicitar (S/)<input name="requested_amount" type="number" inputmode="decimal" min="0.01" max="99999999.99" step="0.01" placeholder="0.00" required></label>
+    <label>Tipo de pago<select name="request_frequency" required><option value="">Selecciona una opción</option><option value="week">Semanal</option><option value="month">Mensual</option></select></label>
+    <p class="hint">Enviaremos tu solicitud para revisión. El préstamo se registrará cuando acordemos sus condiciones.</p>
+    <button class="primary" type="submit">Enviar solicitud</button>
+  </form></details><?php endif; ?>
+  <?php if (!$activeLoanCards): ?><button type="button" disabled>Refinanciar préstamo</button><?php else: ?>
+  <details class="request-choice" <?= ($_POST['request_type'] ?? '') === 'refinanciar' ? 'open' : '' ?>><summary>Refinanciar préstamo</summary>
+  <form method="post">
+    <input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>">
+    <input type="hidden" name="request_loan" value="1">
+    <input type="hidden" name="request_type" value="refinanciar">
+    <p class="request-note">Al refinanciar, el saldo pendiente del préstamo elegido se descuenta del nuevo monto acordado. Recibirás solo la diferencia. Por ejemplo, si solicitas S/ 100 y debes S/ 30, recibirías S/ 70. El préstamo actual sigue vigente hasta que se apruebe y registre la operación.</p>
+    <label>Préstamo que deseas refinanciar
+      <select name="refinance_loan" data-refinance-loan required>
+        <?php foreach ($activeLoanCards as $card): ?><option value="<?= $escape($card['loan']['id']) ?>" data-balance="<?= (int) $card['balance'] ?>">Préstamo <?= (int) $card['number'] ?> · Saldo <?= $money((int) $card['balance']) ?></option><?php endforeach; ?>
+      </select>
+    </label>
+    <label>Nuevo monto total solicitado (S/)<input name="requested_amount" data-refinance-amount type="number" inputmode="decimal" min="0.01" max="99999999.99" step="0.01" placeholder="0.00" required></label>
+    <label>Tipo de pago<select name="request_frequency" required><option value="">Selecciona una opción</option><option value="week">Semanal</option><option value="month">Mensual</option></select></label>
+    <p class="request-result" data-refinance-result aria-live="polite">Indica el nuevo monto para ver la diferencia a recibir.</p>
+    <button class="primary" type="submit">Enviar solicitud de refinanciamiento</button>
+  </form></details><?php endif; ?>
+  </div>
+  <?php if ($loanRequests): ?><h3>Tus solicitudes recientes</h3><ul class="request-history">
+    <?php foreach ($loanRequests as $request): ?><li><?= $escape($request['tipo'] === 'nuevo' ? 'Nuevo préstamo' : 'Refinanciamiento') ?> de <?= $money((int) $request['monto_centimos']) ?> · <?= $escape(['week'=>'Semanal','month'=>'Mensual'][$request['frecuencia']] ?? 'Frecuencia no indicada') ?> · <?= $escape(ucfirst((string) $request['estado'])) ?> · <?= $escape((new DateTimeImmutable($request['creado']))->format('d/m/Y')) ?></li><?php endforeach; ?>
+  </ul><?php endif; ?>
+  <?php endif; ?>
+</section>
 <?php if (($_GET['enviado'] ?? '') === 'auto'): ?><p class="alert alert-success" role="status">Tu captura pasó la revisión automática y registramos el abono. Revisa el saldo actualizado.</p>
 <?php elseif (($_GET['enviado'] ?? '') === 'revision'): ?><p class="alert alert-success" role="status">Recibimos tu captura. La revisión automática no terminó; la revisaremos manualmente.</p>
 <?php elseif (isset($_GET['enviado'])): ?><p class="alert alert-success" role="status">Recibimos tu captura. Está pendiente de revisión.</p><?php endif; ?>
-<?php if ($message): ?><p class="alert alert-error" role="alert"><?= $escape($message) ?></p><?php endif; ?>
+<?php if ($message && !isset($_POST['request_loan'])): ?><p class="alert alert-error" role="alert"><?= $escape($message) ?></p><?php endif; ?>
 <section class="panel" aria-labelledby="upload-title">
   <p class="eyebrow">Pagos</p>
   <h2 id="upload-title">Enviar comprobante de Yape o Plin</h2>
   <p class="section-subtitle">Indica el préstamo y el monto. Al adjuntar la captura, se analizará y enviará automáticamente.</p>
-  <form method="post" action="cliente.php?seccion=enviados" enctype="multipart/form-data" data-yape-upload>
+  <form method="post" action="cliente.php?seccion=panel" enctype="multipart/form-data" data-yape-upload>
     <input type="hidden" name="token" value="<?= $escape($_SESSION['token']) ?>">
     <input type="hidden" name="upload" value="1">
     <div class="fields">
@@ -478,6 +613,7 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
     <button class="primary" type="submit" <?= !$loans ? 'disabled' : '' ?>>Enviar comprobante</button>
   </form>
 </section>
+<?php elseif ($section === 'enviados'): ?>
 <section class="panel" aria-labelledby="proofs-title">
   <h2 id="proofs-title">Comprobantes enviados</h2>
   <p class="section-subtitle">Aquí puedes seguir el estado de tus envíos.</p>
@@ -495,21 +631,14 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <p class="section-subtitle">Capturas de Yape o Plin asociadas al dinero entregado en tus préstamos.</p>
   <?php if ($receivedUnavailable): ?><p class="empty">Los comprobantes recibidos todavía no están disponibles.</p>
   <?php elseif (!$receivedProofs): ?><p class="empty">Todavía no hay comprobantes de desembolso para tus préstamos.</p>
-  <?php else: ?><div class="received-grid">
+  <?php else: ?><ul class="proof-list">
     <?php foreach ($receivedProofs as $proof): ?>
     <?php $imageUrl = 'cliente.php?imagen_recibida='.(int) $proof['id']; ?>
-    <article class="received-card">
-      <a href="<?= $escape($imageUrl) ?>" target="_blank" rel="noopener noreferrer" aria-label="Ver comprobante del préstamo <?= (int) ($loanNumbers[$proof['prestamo_id']] ?? 0) ?>"><img src="<?= $escape($imageUrl) ?>" alt="Comprobante de <?= $escape(ucfirst((string) $proof['medio'])) ?> del préstamo <?= (int) ($loanNumbers[$proof['prestamo_id']] ?? 0) ?>" loading="lazy"></a>
-      <div class="received-info">
-        <h3>Préstamo <?= (int) ($loanNumbers[$proof['prestamo_id']] ?? 0) ?> · <?= $escape(ucfirst((string) $proof['medio'])) ?></h3>
-        <p><?= $money((int) $proof['monto_centimos']) ?> · <?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></p>
-        <div class="received-actions"><a class="proof-link" href="<?= $escape($imageUrl) ?>" target="_blank" rel="noopener noreferrer">Ver captura</a><a class="proof-link" href="<?= $escape($imageUrl) ?>&amp;descargar=1">Descargar</a></div>
-      </div>
-    </article>
+    <li><div><strong><?= $money((int) $proof['monto_centimos']) ?></strong><small><?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></small></div><div class="proof-side"><a class="proof-link" href="<?= $escape($imageUrl) ?>" target="_blank" rel="noopener noreferrer">Ver captura</a><a class="proof-link" href="<?= $escape($imageUrl) ?>&amp;descargar=1">Descargar</a></div></li>
     <?php endforeach; ?>
-  </div><?php endif; ?>
+  </ul><?php endif; ?>
 </section>
 <?php endif; ?>
 <?php endif; ?>
 <footer>Tus datos y comprobantes son privados.</footer>
-</main><script src="cliente-upload.js" defer></script></body></html>
+</main><script src="cliente-upload.js?v=<?= (int) filemtime(__DIR__.'/cliente-upload.js') ?>" defer></script></body></html>
