@@ -212,7 +212,9 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
     }
     $receipt = trim(preg_replace('/[\r\n]+/', ' ', $receipt));
     $sender = trim(preg_replace('/[\r\n]+/', ' ', $sender));
-    $db->beginTransaction();
+    $ownsTransaction = !$db->inTransaction();
+    if ($ownsTransaction) $db->beginTransaction();
+    else $db->exec('SAVEPOINT register_yape_payment');
     try {
         $query = $db->prepare('SELECT dni, prestamo_id, estado, tipo_pago, vencimiento_renovar FROM comprobantes_yape WHERE id=? FOR UPDATE');
         $query->execute([$id]);
@@ -322,10 +324,12 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
             }
         }
         unset($loan);
-        $db->commit();
+        if ($ownsTransaction) $db->commit();
+        else $db->exec('RELEASE SAVEPOINT register_yape_payment');
         return ['revision'=>(int) $row['revision'] + 1, 'data'=>$data];
     } catch (Throwable $error) {
-        if ($db->inTransaction()) $db->rollBack();
+        if ($ownsTransaction && $db->inTransaction()) $db->rollBack();
+        elseif ($db->inTransaction()) $db->exec('ROLLBACK TO SAVEPOINT register_yape_payment');
         throw $error;
     }
 }

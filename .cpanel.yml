@@ -9,5 +9,7 @@ deployment:
     - /bin/cp version-cpanel/clientes-admin.php $DEPLOYPATH/clientes-admin.php
     - /bin/cp version-cpanel/solicitudes.php $DEPLOYPATH/solicitudes.php
     - /bin/cp version-cpanel/prestamos-yape-service.php $DEPLOYPATH/prestamos-yape-service.php
+    - /bin/cp version-cpanel/prestamos-whatsapp-webhook.php $DEPLOYPATH/prestamos-whatsapp-webhook.php
+    - /bin/cp version-cpanel/prestamos-whatsapp-bot.php $DEPLOYPATH/prestamos-whatsapp-bot.php
     - /bin/cp version-cpanel/react-dist/manifest.json $DEPLOYPATH/react-dist/manifest.json
     - /bin/cp -R version-cpanel/react-dist/assets/. $DEPLOYPATH/react-dist/assets/

@@ -12,5 +12,7 @@ return [
     'yape_recipient_prefix'=>'Diego San',
     'whatsapp_auto_enabled'=>false,
     'wasender_api_key'=>'REEMPLAZAR_CLAVE_DE_LA_SESION_EXISTENTE',
+    'wasender_webhook_secret'=>'REEMPLAZAR_SECRETO_DEL_WEBHOOK',
+    'whatsapp_bot_admin_phone'=>'+51929961290',
 ];
 

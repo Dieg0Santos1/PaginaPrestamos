@@ -108,7 +108,23 @@ try {
         $db->commit();
 
         $mediaUrl = null;
-        if ($job['kind'] === 'request') {
+        if ($job['kind'] === 'bot') {
+            $phone = validPhone((string) ($job['recipient'] ?? ''));
+            $message = trim((string) ($job['message_text'] ?? ''));
+            $authorized = $phone !== null && $phone === validPhone(
+                (string) ($config['whatsapp_bot_admin_phone'] ?? '+51929961290'));
+            foreach ($data->friends ?? [] as $friend) {
+                if (preg_match('/^\d{8}$/D', (string) ($friend->dni ?? ''))
+                    && validPhone((string) ($friend->phone ?? '')) === $phone) {
+                    $authorized = true;
+                    break;
+                }
+            }
+            if (!$phone || !$authorized || $message === '') {
+                finish($db, (int) $job['id'], 'skipped', null, null, 'Respuesta del bot no disponible');
+                exit(0);
+            }
+        } elseif ($job['kind'] === 'request') {
             $requestId = str_starts_with((string) $job['loan_id'], 'request:')
                 ? substr((string) $job['loan_id'], 8) : '';
             $phone = (string) ($job['recipient'] ?? '');
