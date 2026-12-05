@@ -135,3 +135,16 @@
 .loan-request-details{display:flex;flex-wrap:wrap;gap:8px 22px}
 .loan-request-details span{display:inline-block}
 .loan-request-actions{margin-top:18px}
+.recent-payments-heading{align-items:center;flex-wrap:wrap}
+.recent-payments-heading h2{margin:0}
+.payment-period-filter{display:flex;flex-wrap:wrap;gap:6px}
+.payment-period-filter button{min-height:34px;padding:6px 10px;background:#eef2f5;color:#234052;font-size:13px}
+.payment-period-filter button[aria-pressed="true"]{background:#1e5bff;color:#fff}
+.payment-date-range{display:flex;flex-wrap:wrap;gap:10px 16px;margin-top:12px}
+.payment-date-range label{margin:0;min-width:170px;font-size:13px}
+.payment-date-range input{margin-top:4px}
+.recent-payments-total{margin:10px 0 12px;color:#526773}
+.recent-payments-total strong{color:#172a39;font-size:18px}
+.refinance-summary{padding:14px 16px;border:1px solid #b7d9d0;border-radius:10px;background:#edf8f4;line-height:1.7}
+.refinance-summary strong{color:#075c4c}
+.refinance-summary [role="alert"]{display:block;color:#932e29;font-weight:700}

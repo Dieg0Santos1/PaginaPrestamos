@@ -7,6 +7,79 @@ final class YapeVoucherException extends RuntimeException {
     }
 }
 
+function voucherAppliedPaid(array $loan): int {
+    $paid = 0;
+    foreach ($loan['payments'] ?? [] as $payment) {
+        if (($payment['kind'] ?? '') !== 'interest-renewal') $paid += (int) $payment['amount'];
+    }
+    return $paid;
+}
+
+function voucherWeeklyExtension(array $loan): bool {
+    return ($loan['frequency'] ?? '') === 'week' && ($loan['count'] ?? 0) > 1;
+}
+
+function voucherInstallmentDate(array $loan, int $index): string {
+    $date = new DateTimeImmutable($loan['first']);
+    if ($loan['frequency'] === 'week' || $loan['frequency'] === 'fortnight') {
+        $date = $date->modify('+'.($index * ($loan['frequency'] === 'week' ? 7 : 15)).' days');
+    } else {
+        $month = $date->modify('first day of this month')->modify('+'.$index.' months');
+        $date = $month->setDate((int) $month->format('Y'), (int) $month->format('n'), min((int) $date->format('j'), (int) $month->format('t')));
+    }
+    foreach ($loan['payments'] ?? [] as $payment) {
+        if (($payment['renewalMode'] ?? '') === 'weekly-extension' && $index >= $payment['extensionFrom']) $date = $date->modify('+7 days');
+    }
+    return $date->format('Y-m-d');
+}
+
+function voucherRenewalBaseDate(array $loan): string {
+    return voucherWeeklyExtension($loan)
+        ? voucherInstallmentDate($loan, intdiv(voucherAppliedPaid($loan), $loan['amount'])) : $loan['first'];
+}
+
+function voucherRenewalInterest(array $loan): ?int {
+    $capital = ($loan['type'] ?? '') === 'old' ? ($loan['originalPrincipal'] ?? null) : ($loan['principal'] ?? null);
+    if (!in_array($loan['type'] ?? '', ['new', 'old'], true)
+        || !in_array($loan['frequency'] ?? '', ['week', 'month'], true) || !is_int($loan['count'] ?? null) || $loan['count'] < 1
+        || ($loan['count'] !== 1 && !voucherWeeklyExtension($loan))
+        || !is_int($capital) || $capital < 1 || !is_int($loan['amount'] ?? null) || $loan['amount'] < 1
+        || $loan['amount'] * $loan['count'] <= $capital) return null;
+    if (voucherWeeklyExtension($loan)) {
+        $paid = voucherAppliedPaid($loan);
+        if ($paid >= $loan['amount'] * $loan['count'] || $paid % $loan['amount'] !== 0) return null;
+    } else {
+        foreach ($loan['payments'] ?? [] as $payment) {
+            if (($payment['kind'] ?? '') !== 'interest-renewal') return null;
+        }
+    }
+    $interest = (int) round(($loan['amount'] * $loan['count'] - $capital) / $loan['count']);
+    return $interest > 0 ? $interest : null;
+}
+
+function voucherRenewalPlan(array $loan, int $amount, string $date, ?string $expectedDue): array {
+    if (voucherRenewalInterest($loan) !== $amount) throw new YapeVoucherException('El préstamo no admite renovación o el monto no coincide con el interés completo.');
+    if (!$expectedDue || voucherRenewalBaseDate($loan) !== $expectedDue) throw new YapeVoucherException('El vencimiento cambió desde el envío. Revisa el comprobante; no se renovó otra vez.');
+    $day = DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+    $today = (new DateTimeImmutable('now', new DateTimeZone('America/Lima')))->format('Y-m-d');
+    if (!$day || $day->format('Y-m-d') !== $date || $date > $today || $date < ($loan['issued'] ?? '1900-01-01'))
+        throw new YapeVoucherException('Fecha de renovación inválida.', 400);
+    foreach ($loan['payments'] ?? [] as $payment) {
+        if ($date < $payment['date']) throw new YapeVoucherException('El pago es anterior a la última renovación.');
+    }
+    if (voucherWeeklyExtension($loan)) {
+        return ['kind'=>'interest-renewal', 'renewalMode'=>'weekly-extension',
+            'extensionFrom'=>intdiv(voucherAppliedPaid($loan), $loan['amount']),
+            'previousDue'=>$expectedDue, 'nextDue'=>(new DateTimeImmutable($expectedDue))->modify('+7 days')->format('Y-m-d')];
+    }
+    $month = $day->modify('first day of next month');
+    $next = $loan['frequency'] === 'week' ? $day->modify('+7 days')
+        : $month->setDate((int) $month->format('Y'), (int) $month->format('n'), min((int) $day->format('j'), (int) $month->format('t')));
+    $nextDue = $next->format('Y-m-d');
+    if ($nextDue <= $expectedDue) throw new YapeVoucherException('El nuevo vencimiento debe ser posterior al actual.');
+    return ['kind'=>'interest-renewal', 'previousDue'=>$expectedDue, 'nextDue'=>$nextDue];
+}
+
 function analyzeYapeVoucher(array $config, array $proof): array {
     $apiKey = $config['openai_api_key'] ?? getenv('OPENAI_API_KEY');
     if (!is_string($apiKey) || trim($apiKey) === '' || !function_exists('curl_init')) {
@@ -141,7 +214,7 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
     $sender = trim(preg_replace('/[\r\n]+/', ' ', $sender));
     $db->beginTransaction();
     try {
-        $query = $db->prepare('SELECT dni, prestamo_id, estado FROM comprobantes_yape WHERE id=? FOR UPDATE');
+        $query = $db->prepare('SELECT dni, prestamo_id, estado, tipo_pago, vencimiento_renovar FROM comprobantes_yape WHERE id=? FOR UPDATE');
         $query->execute([$id]);
         $proof = $query->fetch(PDO::FETCH_ASSOC);
         if (!$proof || $proof['estado'] !== 'pendiente') throw new YapeVoucherException('El comprobante ya fue revisado o no existe.');
@@ -155,7 +228,7 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
         foreach ($data['loans'] ?? [] as $candidate) {
             if (($candidate['person'] ?? '') !== $owners[0]['person']) continue;
             $left = (int) ($candidate['amount'] ?? 0) * (int) ($candidate['count'] ?? 0);
-            foreach ($candidate['payments'] ?? [] as $payment) $left -= (int) ($payment['amount'] ?? 0);
+            foreach ($candidate['payments'] ?? [] as $payment) if (($payment['kind'] ?? '') !== 'interest-renewal') $left -= (int) ($payment['amount'] ?? 0);
             $clientBalanceBefore += max(0, $left);
         }
         $loanIndex = null;
@@ -181,10 +254,15 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
                 }
             }
         }
-        foreach ($loan['payments'] ?? [] as $payment) $paid += (int) ($payment['amount'] ?? 0);
+        foreach ($loan['payments'] ?? [] as $payment) if (($payment['kind'] ?? '') !== 'interest-renewal') $paid += (int) ($payment['amount'] ?? 0);
         $balance = (int) ($loan['amount'] ?? 0) * (int) ($loan['count'] ?? 0) - $paid;
         if ($balance < $amount) throw new YapeVoucherException('El monto supera el saldo pendiente del préstamo.');
         if (!empty($loan['issued']) && $date < $loan['issued']) throw new YapeVoucherException('La fecha es anterior al préstamo.', 400);
+        foreach ($loan['payments'] ?? [] as $previousPayment) {
+            if (($previousPayment['kind'] ?? '') === 'interest-renewal' && $date < $previousPayment['date']) {
+                throw new YapeVoucherException('La fecha es anterior a la última renovación del préstamo.', 400);
+            }
+        }
         $bytes = random_bytes(16);
         $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
         $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
@@ -198,6 +276,12 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
             'verificationMethod'=>$automatic ? 'ai_image' : 'manual_'.$paymentMethod,
             'paymentMethod'=>$paymentMethod,
         ];
+        $renewal = ($proof['tipo_pago'] ?? 'regular') === 'interest-renewal';
+        if ($renewal) {
+            $plan = voucherRenewalPlan($loan, $amount, $date, $proof['vencimiento_renovar']);
+            $paymentEntry = array_merge($paymentEntry, $plan);
+            if (($plan['renewalMode'] ?? '') !== 'weekly-extension') $loan['first'] = $plan['nextDue'];
+        }
         if ($voucherFingerprint !== null) $paymentEntry['voucherFingerprint'] = $voucherFingerprint;
         $loan['payments'][] = $paymentEntry;
         $db->prepare('UPDATE registro SET datos=?, revision=revision+1 WHERE id=1')
@@ -213,7 +297,7 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
                 $message = 'Hola '.$owners[0]['person'].', registramos tu abono de '.$money($amount)
                     .' del '.$parsedDate->format('d/m/Y').' para el préstamo N.º '.($loanIndex + 1).'.';
                 $pending = [];
-                $paidAfter = $paid + $amount;
+                $paidAfter = $paid + ($renewal ? 0 : $amount);
                 for ($index = 0; $index < (int) $loan['count']; $index++) {
                     $left = max(0, (int) $loan['amount'] - max(0, $paidAfter - $index * (int) $loan['amount']));
                     if ($left > 0) $pending[] = 'Cuota N.º '.($index + 1).': '.$money($left);
@@ -222,10 +306,15 @@ function registerYapePayment(PDO $db, array $config, int $id, int $amount, strin
                     ? "\n\nCuotas pendientes (".count($pending)."):\n".implode("\n", $pending)
                     : "\n\nNo quedan cuotas pendientes.";
                 $message .= "\nSaldo pendiente de todo el préstamo: ".$money($balance - $amount).'. Gracias.';
+                if ($renewal) {
+                    $message = 'Hola '.$owners[0]['person'].', recibimos '.$money($amount).' de interés. Este pago no reduce el capital.'
+                        .' Próximo vencimiento: '.(new DateTimeImmutable($plan['nextDue']))->format('d/m/Y')
+                        .'. Saldo pendiente: '.$money($balance).'. Gracias.';
+                }
                 $enqueue = $db->prepare("INSERT IGNORE INTO whatsapp_outbox
                     (message_key, kind, loan_id, message_text) VALUES (?, 'payment', ?, ?)");
                 $enqueue->execute([hash('sha256', 'payment:'.$loan['id'].':'.$paymentId), $loan['id'], $message]);
-                if ($clientBalanceBefore > 0 && $clientBalanceBefore === $amount) {
+                if (!$renewal && $clientBalanceBefore > 0 && $clientBalanceBefore === $amount) {
                     $enqueueRenewal = $db->prepare("INSERT IGNORE INTO whatsapp_outbox
                         (message_key, kind, loan_id) VALUES (?, 'renewal', ?)");
                     $enqueueRenewal->execute([hash('sha256', 'renewal:'.$loan['id'].':'.$paymentId), $loan['id']]);

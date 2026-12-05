@@ -35,11 +35,17 @@ function dueDate(string $first, string $frequency, int $index): string {
 
 function installments(object $loan): array {
     $paid = 0;
-    foreach ($loan->payments ?? [] as $payment) $paid += (int) ($payment->amount ?? 0);
+    foreach ($loan->payments ?? [] as $payment) if (($payment->kind ?? '') !== 'interest-renewal') $paid += (int) ($payment->amount ?? 0);
     $rows = [];
     for ($i = 0; $i < (int) ($loan->count ?? 0) && $i < 120; $i++) {
         $amount = (int) ($loan->amount ?? 0);
-        $rows[$i] = ['date'=>dueDate((string) $loan->first, (string) $loan->frequency, $i),
+        $due = dueDate((string) $loan->first, (string) $loan->frequency, $i);
+        foreach ($loan->payments ?? [] as $payment) {
+            if (($payment->renewalMode ?? '') === 'weekly-extension' && $i >= $payment->extensionFrom) {
+                $due = (new DateTimeImmutable($due))->modify('+7 days')->format('Y-m-d');
+            }
+        }
+        $rows[$i] = ['date'=>$due,
             'left'=>max($amount - $paid, 0)];
         $paid = max($paid - $amount, 0);
     }
@@ -102,7 +108,69 @@ try {
         $db->commit();
 
         $mediaUrl = null;
-        if ($job['kind'] === 'access') {
+        if ($job['kind'] === 'request') {
+            $requestId = str_starts_with((string) $job['loan_id'], 'request:')
+                ? substr((string) $job['loan_id'], 8) : '';
+            $phone = (string) ($job['recipient'] ?? '');
+            if (!ctype_digit($requestId) || !in_array($phone, ['+51929961290', '+51942480155'], true)) {
+                finish($db, (int) $job['id'], 'failed', $phone, null, 'Aviso de solicitud inválido');
+                exit(1);
+            }
+            $requestQuery = $db->prepare('SELECT nombre_cliente, dni, tipo, frecuencia, prestamo_id,
+                monto_centimos, saldo_descontar_centimos, diferencia_centimos, deposito_medio,
+                qr_imagen, qr_imagen_tipo, creado
+                FROM solicitudes_prestamo WHERE id=?');
+            $requestQuery->execute([$requestId]);
+            $request = $requestQuery->fetch(PDO::FETCH_ASSOC);
+            if (!$request) {
+                finish($db, (int) $job['id'], 'skipped', $phone, null, 'La solicitud ya no existe');
+                exit(0);
+            }
+            $name = trim(preg_replace('/[\r\n]+/', ' ', (string) $request['nombre_cliente']));
+            $frequency = ['week'=>'semanal', 'month'=>'mensual'][(string) $request['frecuencia']] ?? 'no indicada';
+            $message = ($request['tipo'] === 'refinanciar' ? 'Nueva solicitud de refinanciamiento' : 'Nueva solicitud de préstamo')
+                ."\nCliente: ".$name."\nDNI: ".$request['dni']
+                ."\nMonto solicitado: ".money((int) $request['monto_centimos'])
+                ."\nPago: ".$frequency;
+            if ($request['tipo'] === 'refinanciar') {
+                $message .= "\nSaldo a descontar al solicitar: ".money((int) $request['saldo_descontar_centimos'])
+                    ."\nDiferencia estimada: ".money((int) $request['diferencia_centimos']);
+            }
+            $message .= "\nDepósito solicitado por: ".strtoupper((string) $request['deposito_medio']);
+            $message .= "\nRecibida: ".(new DateTimeImmutable($request['creado']))->format('d/m/Y H:i')
+                ."\nRevisar en la pestaña Solicitudes del panel.";
+            if (!in_array($request['deposito_medio'], ['yape', 'plin'], true)
+                || !in_array($request['qr_imagen_tipo'], ['image/jpeg', 'image/png'], true)
+                || !is_string($request['qr_imagen']) || strlen($request['qr_imagen']) < 1
+                || strlen($request['qr_imagen']) > 2000000) {
+                finish($db, (int) $job['id'], 'failed', $phone, $message, 'Código QR de solicitud inválido');
+                exit(1);
+            }
+            $upload = curl_init('https://wasenderapi.com/api/upload');
+            curl_setopt_array($upload, [CURLOPT_POST=>true, CURLOPT_RETURNTRANSFER=>true,
+                CURLOPT_HTTPHEADER=>['Authorization: Bearer '.$apiKey, 'Content-Type: '.$request['qr_imagen_tipo']],
+                CURLOPT_POSTFIELDS=>$request['qr_imagen'], CURLOPT_CONNECTTIMEOUT=>5, CURLOPT_TIMEOUT=>30]);
+            $uploaded = curl_exec($upload);
+            $uploadHttp = (int) curl_getinfo($upload, CURLINFO_RESPONSE_CODE);
+            curl_close($upload);
+            $uploadResult = is_string($uploaded) ? json_decode($uploaded, true) : null;
+            $candidateUrl = $uploadResult['publicUrl'] ?? null;
+            $host = is_string($candidateUrl) ? parse_url($candidateUrl, PHP_URL_HOST) : null;
+            if ($uploadHttp < 200 || $uploadHttp >= 300 || ($uploadResult['success'] ?? false) !== true
+                || !is_string($candidateUrl) || !is_string($host)
+                || !str_starts_with($candidateUrl, 'https://')
+                || ($host !== 'wasenderapi.com' && !str_ends_with($host, '.wasenderapi.com'))) {
+                if (($uploadHttp === 0 || $uploadHttp === 429 || $uploadHttp >= 500) && (int) $job['attempts'] < 2) {
+                    $db->prepare("UPDATE whatsapp_outbox SET status='pending', claimed_at=NULL,
+                        next_attempt_at=DATE_ADD(NOW(), INTERVAL 60 SECOND), last_error=? WHERE id=?")
+                        ->execute(['Error temporal al subir QR (HTTP '.$uploadHttp.')', $job['id']]);
+                    exit(0);
+                }
+                finish($db, (int) $job['id'], 'failed', $phone, $message, 'No se pudo subir el QR');
+                exit(1);
+            }
+            $mediaUrl = $candidateUrl;
+        } elseif ($job['kind'] === 'access') {
             $dni = str_starts_with($job['loan_id'], 'client:') ? substr($job['loan_id'], 7) : '';
             $friend = null;
             foreach ($data->friends ?? [] as $candidate) {
@@ -149,14 +217,33 @@ try {
                 $name = trim(str_replace('*', '', preg_replace('/[\r\n]+/', ' ', $person)));
                 $principal = ($loan->type ?? '') === 'old' && is_int($loan->originalPrincipal ?? null)
                     ? $loan->originalPrincipal : (int) ($loan->principal ?? 0);
-                $message = 'Hola *'.$name."*:\n"
-                    .'Registramos tu préstamo de '.money($principal).' con '.(int) $loan->count
-                    .' cuota(s) de '.money((int) $loan->amount).".\n"
-                    .'La primera vence el '.date('d/m/Y', strtotime((string) $loan->first)).'. Gracias.';
-                $voucherQuery = $db->prepare('SELECT imagen, imagen_tipo FROM comprobantes_desembolso WHERE prestamo_id=?');
+                if (isset($loan->refinance)) {
+                    $previousId = (string) ($loan->refinance->fromLoanId ?? '');
+                    $previousNumber = 0;
+                    foreach ($data->loans ?? [] as $index=>$candidate) {
+                        if (($candidate->id ?? null) === $previousId) { $previousNumber = $index + 1; break; }
+                    }
+                    $message = 'Hola *'.$name."*:\n"
+                        .'Registramos tu refinanciamiento. Nuevo préstamo: '.money($principal).".\n"
+                        .'Saldo pendiente del préstamo anterior'.($previousNumber ? ' N.º '.$previousNumber : '')
+                        .' compensado: '.money((int) $loan->refinance->settled).".\n"
+                        .'Importe enviado por Yape o Plin: '.money((int) $loan->refinance->disbursed).".\n"
+                        .'El saldo anterior quedó cancelado mediante esta compensación; no es un pago adicional que hayas enviado.'
+                        ."\nNuevo plan: ".(int) $loan->count.' cuota(s) de '.money((int) $loan->amount)
+                        .'. Primera cuota: '.date('d/m/Y', strtotime((string) $loan->first)).'. Gracias.';
+                } else {
+                    $message = 'Hola *'.$name."*:\n"
+                        .'Registramos tu préstamo de '.money($principal).' con '.(int) $loan->count
+                        .' cuota(s) de '.money((int) $loan->amount).".\n"
+                        .'La primera vence el '.date('d/m/Y', strtotime((string) $loan->first)).'. Gracias.';
+                }
+                $voucherQuery = $db->prepare('SELECT imagen, imagen_tipo, medio FROM comprobantes_desembolso WHERE prestamo_id=?');
                 $voucherQuery->execute([$loan->id]);
                 $voucher = $voucherQuery->fetch(PDO::FETCH_ASSOC);
                 if ($voucher) {
+                    if (isset($loan->refinance)) {
+                        $message = str_replace('Yape o Plin', $voucher['medio'] === 'plin' ? 'Plin' : 'Yape', $message);
+                    }
                     if (!in_array($voucher['imagen_tipo'], ['image/jpeg','image/png'], true)
                         || !is_string($voucher['imagen']) || strlen($voucher['imagen']) > 4000000) {
                         finish($db, (int) $job['id'], 'failed', $phone, $message, 'Imagen de desembolso inválida');
@@ -215,7 +302,7 @@ try {
                 foreach ($loans as $candidate) {
                     if (($candidate->person ?? '') !== $person) continue;
                     $left = (int) ($candidate->amount ?? 0) * (int) ($candidate->count ?? 0);
-                    foreach ($candidate->payments ?? [] as $paid) $left -= (int) ($paid->amount ?? 0);
+                    foreach ($candidate->payments ?? [] as $paid) if (($paid->kind ?? '') !== 'interest-renewal') $left -= (int) ($paid->amount ?? 0);
                     $clientBalance += max(0, $left);
                 }
                 if ($clientBalance !== 0) {

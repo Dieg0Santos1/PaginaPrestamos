@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS comprobantes_yape (
   imagen LONGBLOB NOT NULL,
   imagen_tipo VARCHAR(20) NOT NULL,
   estado VARCHAR(16) NOT NULL DEFAULT 'pendiente',
+  tipo_pago VARCHAR(24) NOT NULL DEFAULT 'regular',
+  vencimiento_renovar DATE NULL,
   creado DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   revisado DATETIME NULL,
   INDEX por_estado (estado, creado),
@@ -67,10 +69,22 @@ CREATE TABLE IF NOT EXISTS solicitudes_prestamo (
   monto_centimos BIGINT UNSIGNED NOT NULL,
   saldo_descontar_centimos BIGINT UNSIGNED NOT NULL DEFAULT 0,
   diferencia_centimos BIGINT UNSIGNED NOT NULL,
+  deposito_medio VARCHAR(8) NULL,
+  qr_imagen LONGBLOB NULL,
+  qr_imagen_tipo VARCHAR(20) NULL,
   estado VARCHAR(16) NOT NULL DEFAULT 'pendiente',
   creado DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   revisado DATETIME NULL,
   INDEX por_cliente (dni, creado),
   INDEX por_estado (estado, creado)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS cliente_qr (
+  dni CHAR(8) NOT NULL,
+  medio VARCHAR(8) NOT NULL,
+  imagen LONGBLOB NOT NULL,
+  imagen_tipo VARCHAR(20) NOT NULL,
+  actualizado DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (dni, medio)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 

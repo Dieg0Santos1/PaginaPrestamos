@@ -61,6 +61,25 @@ if (yapeForm) {
   const status = yapeForm.querySelector('[data-yape-status]');
   const submitButton = yapeForm.querySelector('button[type="submit"]');
   let submitting = false;
+  const renewalHint = yapeForm.querySelector('[data-renewal-hint]');
+  const updatePaymentKind = () => {
+    const selected = loan.selectedOptions[0];
+    const interest = Number(selected?.dataset.interest || 0);
+    const wasReadOnly = amount.readOnly;
+    amount.readOnly = interest > 0;
+    if (interest > 0) amount.value = (interest / 100).toFixed(2);
+    else if (wasReadOnly) amount.value = '';
+    if (renewalHint) {
+      renewalHint.hidden = interest <= 0;
+      renewalHint.textContent = interest > 0 && selected.dataset.extension === '1'
+        ? 'Se registrará solo el interés de una semana, sin reducir el capital ni el saldo pendiente. Al aprobar el comprobante, las cuotas pendientes se desplazarán siete días desde sus vencimientos actuales. No registres este pago otra vez.'
+        : interest > 0
+        ? `Se registrará solo el interés y se conservará el capital. Al aprobar el comprobante, el nuevo vencimiento será ${selected.dataset.period === 'week' ? 'siete días' : 'un mes'} después de la fecha del pago. No registres este mismo pago otra vez.`
+        : '';
+    }
+  };
+  loan.addEventListener('change', updatePaymentKind);
+  updatePaymentKind();
 
   const submitWhenReady = () => {
     if (submitting || !file.files?.length) return;
@@ -80,7 +99,9 @@ if (yapeForm) {
       return;
     }
     submitting = true;
-    status.textContent = 'Analizando la captura y registrando el abono si los datos son correctos. Espera un momento…';
+    status.textContent = amount.readOnly
+      ? 'Analizando la captura para registrar el interés y renovar si los datos son correctos. Espera un momento…'
+      : 'Analizando la captura y registrando el abono si los datos son correctos. Espera un momento…';
     submitButton.disabled = true;
   });
 }

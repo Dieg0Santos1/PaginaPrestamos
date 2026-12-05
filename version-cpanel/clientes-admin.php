@@ -35,6 +35,20 @@ try {
         $config['user'], $config['password'],
         [PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION, PDO::ATTR_EMULATE_PREPARES=>false]);
     $action = $_GET['action'] ?? '';
+    if ($action === 'request-qr' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+        $id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);
+        if (!$id) { http_response_code(400); exit; }
+        $query = $db->prepare('SELECT qr_imagen, qr_imagen_tipo FROM solicitudes_prestamo WHERE id=?');
+        $query->execute([$id]);
+        $qr = $query->fetch(PDO::FETCH_ASSOC);
+        if (!$qr || !is_string($qr['qr_imagen']) || !in_array($qr['qr_imagen_tipo'], ['image/jpeg', 'image/png'], true)) {
+            http_response_code(404); exit;
+        }
+        header('Content-Type: '.$qr['qr_imagen_tipo']);
+        header('Content-Disposition: inline; filename="qr-solicitud-'.$id.'"');
+        echo $qr['qr_imagen'];
+        exit;
+    }
     if ($action === 'image' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);
         if (!$id) { http_response_code(400); exit; }
@@ -48,14 +62,15 @@ try {
         exit;
     }
     if ($action === 'list' && $_SERVER['REQUEST_METHOD'] === 'GET') {
-        $rows = $db->query('SELECT id, dni, prestamo_id, monto_centimos, estado, creado, revisado
+        $rows = $db->query('SELECT id, dni, prestamo_id, monto_centimos, estado, creado, revisado, tipo_pago, vencimiento_renovar
             FROM comprobantes_yape ORDER BY creado DESC, id DESC LIMIT 300')->fetchAll(PDO::FETCH_ASSOC);
         echo json_encode($rows, JSON_THROW_ON_ERROR);
         exit;
     }
     if ($action === 'loan-requests' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $rows = $db->query("SELECT id, dni, nombre_cliente, tipo, frecuencia, prestamo_id, monto_centimos,
-            saldo_descontar_centimos, diferencia_centimos, estado, creado, revisado
+            saldo_descontar_centimos, diferencia_centimos, deposito_medio,
+            (qr_imagen IS NOT NULL) AS tiene_qr, estado, creado, revisado
             FROM solicitudes_prestamo ORDER BY (estado = 'pendiente') DESC, creado DESC, id DESC LIMIT 300")
             ->fetchAll(PDO::FETCH_ASSOC);
         echo json_encode($rows, JSON_THROW_ON_ERROR);
@@ -120,7 +135,7 @@ try {
             }
             if ((int) str_replace('.', '', $analysis['amount']) !== (int) $amount) {
                 http_response_code(422);
-                echo json_encode(['error'=>'El monto del comprobante (S/ '.$analysis['amount'].') no coincide con el monto prestado.']);
+                echo json_encode(['error'=>'El monto del comprobante (S/ '.$analysis['amount'].') no coincide con el importe que se enviará al cliente.']);
                 exit;
             }
             $db->exec('DELETE FROM comprobantes_desembolso
@@ -186,105 +201,29 @@ try {
             echo json_encode(['error'=>'Revisa el monto, la fecha y los datos del voucher.']);
             exit;
         }
-        $receipt = trim(preg_replace('/[\r\n]+/', ' ', $receipt));
-        $sender = trim(preg_replace('/[\r\n]+/', ' ', $sender));
-        $db->beginTransaction();
-        $reject = static function (int $status, string $message) use ($db): void {
-            $db->rollBack();
-            http_response_code($status);
-            echo json_encode(['error'=>$message]);
+        try {
+            echo json_encode(registerYapePayment($db, $config, $id, $amount, $date, $receipt, $sender, false, null, $paymentMethod), JSON_THROW_ON_ERROR);
+        } catch (YapeVoucherException $error) {
+            http_response_code($error->httpStatus);
+            echo json_encode(['error'=>$error->getMessage()], JSON_THROW_ON_ERROR);
+        }
+        exit;
+    }
+    if ($action === 'delete-proof') {
+        $id = $input['id'] ?? null;
+        if (!is_int($id) || $id < 1) {
+            http_response_code(400);
+            echo json_encode(['error'=>'Comprobante no válido.']);
             exit;
-        };
-        $query = $db->prepare('SELECT dni, prestamo_id, estado FROM comprobantes_yape WHERE id=? FOR UPDATE');
-        $query->execute([$id]);
-        $proof = $query->fetch(PDO::FETCH_ASSOC);
-        if (!$proof || $proof['estado'] !== 'pendiente') $reject(409, 'El comprobante ya fue revisado o no existe.');
-        $row = $db->query('SELECT datos, revision FROM registro WHERE id=1 FOR UPDATE')->fetch(PDO::FETCH_ASSOC);
-        if (!$row) $reject(503, 'No se encontró el registro de préstamos.');
-        $data = json_decode($row['datos'], true, 512, JSON_THROW_ON_ERROR);
-        $owners = array_values(array_filter($data['friends'] ?? [],
-            static fn ($friend) => ($friend['dni'] ?? '') === $proof['dni']));
-        if (count($owners) !== 1) $reject(409, 'El DNI del comprobante no identifica a un solo cliente.');
-        $clientBalanceBefore = 0;
-        foreach ($data['loans'] ?? [] as $candidate) {
-            if (($candidate['person'] ?? '') !== $owners[0]['person']) continue;
-            $left = (int) ($candidate['amount'] ?? 0) * (int) ($candidate['count'] ?? 0);
-            foreach ($candidate['payments'] ?? [] as $payment) $left -= (int) ($payment['amount'] ?? 0);
-            $clientBalanceBefore += max(0, $left);
         }
-        $loanIndex = null;
-        foreach ($data['loans'] ?? [] as $index=>$loan) {
-            if (($loan['id'] ?? '') === $proof['prestamo_id']
-                && ($loan['person'] ?? '') === $owners[0]['person']) {
-                $loanIndex = $index;
-                break;
-            }
+        $statement = $db->prepare("DELETE FROM comprobantes_yape WHERE id=? AND estado='rechazado'");
+        $statement->execute([$id]);
+        if ($statement->rowCount() !== 1) {
+            http_response_code(409);
+            echo json_encode(['error'=>'Solo se pueden eliminar capturas rechazadas. El comprobante cambió o ya no existe. Actualiza la página.']);
+            exit;
         }
-        if ($loanIndex === null) $reject(409, 'El préstamo del comprobante ya no corresponde al cliente.');
-        $loan = &$data['loans'][$loanIndex];
-        $paid = 0;
-        $normalizedReceipt = voucherReferenceKey($receipt);
-        foreach ($data['loans'] as $candidate) {
-            foreach ($candidate['payments'] ?? [] as $payment) {
-                if (($payment['proofId'] ?? null) === $id) $reject(409, 'Este comprobante ya tiene un abono.');
-                if (strlen($normalizedReceipt) >= 6
-                    && voucherReferenceKey((string) ($payment['voucherReference'] ?? '')) === $normalizedReceipt) {
-                    $reject(409, 'Ese número de operación ya está registrado en otro abono.');
-                }
-            }
-        }
-        foreach ($loan['payments'] ?? [] as $payment) $paid += (int) ($payment['amount'] ?? 0);
-        $balance = (int) ($loan['amount'] ?? 0) * (int) ($loan['count'] ?? 0) - $paid;
-        if ($balance < $amount) $reject(409, 'El monto supera el saldo pendiente del préstamo.');
-        if (!empty($loan['issued']) && $date < $loan['issued']) $reject(400, 'La fecha es anterior al préstamo.');
-        $bytes = random_bytes(16);
-        $bytes[6] = chr((ord($bytes[6]) & 0x0f) | 0x40);
-        $bytes[8] = chr((ord($bytes[8]) & 0x3f) | 0x80);
-        $hex = bin2hex($bytes);
-        $paymentId = substr($hex, 0, 8).'-'.substr($hex, 8, 4).'-'.substr($hex, 12, 4)
-            .'-'.substr($hex, 16, 4).'-'.substr($hex, 20);
-        $loan['payments'][] = [
-            'id'=>$paymentId, 'amount'=>$amount, 'date'=>$date,
-            'createdAt'=>(int) round(microtime(true) * 1000),
-            'proofId'=>$id, 'voucherReference'=>$receipt, 'voucherSender'=>$sender,
-            'verificationMethod'=>'manual_'.$paymentMethod, 'paymentMethod'=>$paymentMethod,
-        ];
-        $db->prepare('UPDATE registro SET datos=?, revision=revision+1 WHERE id=1')
-            ->execute([json_encode($data, JSON_THROW_ON_ERROR)]);
-        $mark = $db->prepare("UPDATE comprobantes_yape SET estado='verificado', revisado=NOW()
-            WHERE id=? AND estado='pendiente'");
-        $mark->execute([$id]);
-        if ($mark->rowCount() !== 1) $reject(409, 'El comprobante cambió. Recarga la página.');
-        if (!empty($config['whatsapp_auto_enabled']) && !empty($owners[0]['whatsappConsent'])) {
-            $phone = preg_replace('/\D+/', '', (string) ($owners[0]['phone'] ?? ''));
-            if (preg_match('/^(?:9\d{8}|519\d{8})$/', $phone)) {
-                $money = static fn (int $cents): string => 'S/ '.number_format($cents / 100, 2, '.', ',');
-                $message = 'Hola '.$owners[0]['person'].', registramos tu abono de '.$money($amount)
-                    .' del '.$parsedDate->format('d/m/Y').' para el préstamo N.º '.($loanIndex + 1)
-                    .'.';
-                $pending = [];
-                $paidAfter = $paid + $amount;
-                for ($index = 0; $index < (int) $loan['count']; $index++) {
-                    $left = max(0, (int) $loan['amount'] - max(0, $paidAfter - $index * (int) $loan['amount']));
-                    if ($left > 0) $pending[] = 'Cuota N.º '.($index + 1).': '.$money($left);
-                }
-                $message .= $pending
-                    ? "\n\nCuotas pendientes (".count($pending)."):\n".implode("\n", $pending)
-                    : "\n\nNo quedan cuotas pendientes.";
-                $message .= "\nSaldo pendiente de todo el préstamo: ".$money($balance - $amount).'. Gracias.';
-                $enqueue = $db->prepare("INSERT IGNORE INTO whatsapp_outbox
-                    (message_key, kind, loan_id, message_text) VALUES (?, 'payment', ?, ?)");
-                $enqueue->execute([hash('sha256', 'payment:'.$loan['id'].':'.$paymentId), $loan['id'], $message]);
-                if ($clientBalanceBefore > 0 && $clientBalanceBefore === $amount) {
-                    $enqueueRenewal = $db->prepare("INSERT IGNORE INTO whatsapp_outbox
-                        (message_key, kind, loan_id) VALUES (?, 'renewal', ?)");
-                    $enqueueRenewal->execute([hash('sha256', 'renewal:'.$loan['id'].':'.$paymentId), $loan['id']]);
-                }
-            }
-        }
-        unset($loan);
-        $db->commit();
-        echo json_encode(['revision'=>(int) $row['revision'] + 1, 'data'=>$data], JSON_THROW_ON_ERROR);
+        echo json_encode(['ok'=>true]);
         exit;
     }
     if ($action === 'review') {
@@ -295,8 +234,8 @@ try {
             exit;
         }
         $statement = $db->prepare("UPDATE comprobantes_yape SET estado=?, revisado=NOW()
-            WHERE id=? AND estado='pendiente'");
-        $statement->execute([$status, $id]);
+            WHERE id=? AND estado='pendiente' AND (?='rechazado' OR tipo_pago='regular')");
+        $statement->execute([$status, $id, $status]);
         if ($statement->rowCount() !== 1) { http_response_code(409); exit; }
         echo json_encode(['ok'=>true]);
         exit;

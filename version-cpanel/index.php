@@ -74,6 +74,39 @@ try {
         $request = json_decode($raw);
         if (!is_int($request->revision ?? null) || !is_array($request->data->loans ?? null)
             || !is_array($request->data->friends ?? null)) { http_response_code(400); exit; }
+        require_once __DIR__.'/prestamos-yape-service.php';
+        foreach ($request->data->loans as $loanObject) {
+            $loan = json_decode(json_encode($loanObject, JSON_THROW_ON_ERROR), true, 512, JSON_THROW_ON_ERROR);
+            $renewals = array_values(array_filter($loan['payments'] ?? [], static fn ($p) => ($p['kind'] ?? '') === 'interest-renewal'));
+            if (!$renewals) continue;
+            $replay = $loan;
+            $replay['first'] = voucherWeeklyExtension($loan) ? $loan['first'] : ($renewals[0]['previousDue'] ?? '');
+            $replay['payments'] = [];
+            $lastRenewal = null;
+            try {
+                foreach ($loan['payments'] as $payment) {
+                    if (($payment['kind'] ?? '') !== 'interest-renewal') {
+                        if ($lastRenewal && ($payment['date'] ?? '') < $lastRenewal['date']) throw new YapeVoucherException('El abono es anterior a la renovación.');
+                        $replay['payments'][] = $payment;
+                        continue;
+                    }
+                    if (!is_int($payment['amount'] ?? null) || !is_string($payment['date'] ?? null)) throw new YapeVoucherException('Pago inválido.');
+                    $plan = voucherRenewalPlan($replay, $payment['amount'], $payment['date'], $payment['previousDue'] ?? null);
+                    foreach (['previousDue','nextDue','renewalMode','extensionFrom'] as $field) {
+                        if (($plan[$field] ?? null) !== ($payment[$field] ?? null)) throw new YapeVoucherException('Cronograma de renovación inválido.');
+                    }
+                    if (($plan['renewalMode'] ?? '') !== 'weekly-extension') $replay['first'] = $plan['nextDue'];
+                    $replay['payments'][] = $payment;
+                    $lastRenewal = $payment;
+                }
+                if ($replay['first'] !== $loan['first']) throw new YapeVoucherException('Vencimiento de renovación inválido.');
+            } catch (YapeVoucherException $error) {
+                http_response_code(400);
+                header('Content-Type: application/json; charset=utf-8');
+                echo json_encode(['error'=>$error->getMessage()]);
+                exit;
+            }
+        }
         $db->beginTransaction();
         $previous = $db->query('SELECT datos, revision FROM registro WHERE id=1 FOR UPDATE')->fetch(PDO::FETCH_ASSOC);
         if (!$previous || (int) $previous['revision'] !== $request->revision) {
@@ -89,7 +122,7 @@ try {
                     $person = $loan->person ?? null;
                     if (!is_string($person) || !is_int($loan->amount ?? null) || !is_int($loan->count ?? null)) continue;
                     $paid = 0;
-                    foreach ($loan->payments ?? [] as $payment) $paid += (int) ($payment->amount ?? 0);
+                    foreach ($loan->payments ?? [] as $payment) if (($payment->kind ?? '') !== 'interest-renewal') $paid += (int) ($payment->amount ?? 0);
                     if ($loan->amount * $loan->count > $paid) $counts[$person] = ($counts[$person] ?? 0) + 1;
                 }
                 return $counts;
@@ -104,6 +137,87 @@ try {
                     echo json_encode(['error'=>'El cliente ya tiene dos préstamos activos.']);
                     exit;
                 }
+            }
+            $previousLoansById = [];
+            foreach ($oldSnapshotForLimit->loans ?? [] as $oldLoan) {
+                if (is_string($oldLoan->id ?? null)) $previousLoansById[$oldLoan->id] = $oldLoan;
+            }
+            $currentLoansById = [];
+            foreach ($request->data->loans as $loan) {
+                if (is_string($loan->id ?? null)) $currentLoansById[$loan->id] = $loan;
+            }
+            $refinanceError = null;
+            $newRefinancedLoan = null;
+            foreach ($request->data->loans as $loan) {
+                if (!isset($loan->refinance)) continue;
+                if (isset($previousLoansById[$loan->id])) {
+                    if (($previousLoansById[$loan->id]->refinance ?? null) != $loan->refinance) {
+                        $refinanceError = 'Los datos del refinanciamiento no se pueden cambiar.';
+                        break;
+                    }
+                    continue;
+                }
+                $ref = $loan->refinance;
+                $old = is_string($ref->fromLoanId ?? null) ? ($previousLoansById[$ref->fromLoanId] ?? null) : null;
+                $updatedOld = $old ? ($currentLoansById[$old->id] ?? null) : null;
+                $oldPayments = $old->payments ?? null;
+                $newPayments = $updatedOld->payments ?? null;
+                $before = is_array($oldPayments) ? (int) $old->amount * (int) $old->count : 0;
+                if (is_array($oldPayments)) foreach ($oldPayments as $paid) {
+                    if (($paid->kind ?? '') !== 'interest-renewal') $before -= (int) ($paid->amount ?? 0);
+                }
+                $last = is_array($newPayments) ? ($newPayments[count($newPayments)-1] ?? null) : null;
+                $oldWithoutPayments = $old ? clone $old : null;
+                $newWithoutPayments = $updatedOld ? clone $updatedOld : null;
+                if ($oldWithoutPayments) unset($oldWithoutPayments->payments);
+                if ($newWithoutPayments) unset($newWithoutPayments->payments);
+                if (($loan->type ?? null) !== 'new'
+                    || !is_int($loan->principal ?? null) || !is_int($ref->settled ?? null)
+                    || !is_int($ref->disbursed ?? null) || !$old || !$updatedOld
+                    || ($old->person ?? null) !== ($loan->person ?? null)
+                    || $before < 1 || $ref->settled !== $before || $ref->disbursed < 1
+                    || $loan->principal !== $ref->settled + $ref->disbursed
+                    || !is_array($newPayments) || count($newPayments) !== count($oldPayments) + 1
+                    || array_slice($newPayments, 0, count($oldPayments)) != $oldPayments
+                    || $oldWithoutPayments != $newWithoutPayments
+                    || ($last->kind ?? null) !== 'refinance-settlement'
+                    || ($last->refinanceLoanId ?? null) !== $loan->id
+                    || ($last->amount ?? null) !== $ref->settled
+                    || ($last->date ?? null) !== ($loan->issued ?? null)) {
+                    $refinanceError = 'El refinanciamiento no coincide con el saldo anterior. Recarga y revisa los datos.';
+                    break;
+                }
+                $newRefinancedLoan = $loan;
+            }
+            foreach ($request->data->loans as $loan) {
+                foreach ($loan->payments ?? [] as $payment) {
+                    if (($payment->kind ?? '') !== 'refinance-settlement') continue;
+                    $newLoan = is_string($payment->refinanceLoanId ?? null)
+                        ? ($currentLoansById[$payment->refinanceLoanId] ?? null) : null;
+                    if (!$newLoan || ($newLoan->refinance->fromLoanId ?? null) !== ($loan->id ?? null)
+                        || ($newLoan->refinance->settled ?? null) !== ($payment->amount ?? null)) {
+                        $refinanceError = 'La compensación de refinanciamiento no está vinculada a un préstamo válido.';
+                        break 2;
+                    }
+                }
+            }
+            foreach ($previousLoansById as $oldLoan) {
+                foreach ($oldLoan->payments ?? [] as $payment) {
+                    if (($payment->kind ?? '') !== 'refinance-settlement') continue;
+                    $updated = $currentLoansById[$oldLoan->id] ?? null;
+                    $same = false;
+                    foreach ($updated->payments ?? [] as $candidate) {
+                        if (($candidate->id ?? null) === ($payment->id ?? null) && $candidate == $payment) $same = true;
+                    }
+                    if (!$same) $refinanceError = 'No se puede modificar una compensación vinculada a un refinanciamiento.';
+                }
+            }
+            if ($refinanceError !== null) {
+                $db->rollBack();
+                http_response_code(409);
+                header('Content-Type: application/json; charset=utf-8');
+                echo json_encode(['error'=>$refinanceError]);
+                exit;
             }
         }
         $accessChange = $request->client_access ?? null;
@@ -167,6 +281,13 @@ try {
             }
         }
         $voucherToken = $request->disbursement_voucher ?? null;
+        if (!empty($newRefinancedLoan) && $voucherToken === null) {
+            $db->rollBack();
+            http_response_code(400);
+            header('Content-Type: application/json; charset=utf-8');
+            echo json_encode(['error'=>'Adjunta el comprobante del importe transferido para registrar el refinanciamiento.']);
+            exit;
+        }
         if ($voucherToken !== null) {
             if (!is_string($voucherToken) || !preg_match('/^[a-f0-9]{64}$/D', $voucherToken)
                 || !empty($request->restore)) {
@@ -191,11 +312,14 @@ try {
                 WHERE token=? AND prestamo_id IS NULL AND creado >= NOW() - INTERVAL 1 DAY FOR UPDATE');
             $voucherQuery->execute([$voucherToken]);
             $voucherAmount = $voucherQuery->fetchColumn();
-            if ($voucherAmount === false || (int) $voucherAmount !== $newLoans[0]->principal) {
+            $expectedVoucherAmount = isset($newLoans[0]->refinance)
+                ? ($newLoans[0]->refinance->disbursed ?? null) : $newLoans[0]->principal;
+            if ($voucherAmount === false || !is_int($expectedVoucherAmount)
+                || (int) $voucherAmount !== $expectedVoucherAmount) {
                 $db->rollBack();
                 http_response_code(409);
                 header('Content-Type: application/json');
-                echo json_encode(['error'=>'El comprobante no corresponde al monto prestado. Vuelve a adjuntarlo.']);
+                echo json_encode(['error'=>'El comprobante no corresponde al importe transferido. Vuelve a adjuntarlo.']);
                 exit;
             }
             $db->prepare('UPDATE comprobantes_desembolso SET prestamo_id=? WHERE token=? AND prestamo_id IS NULL')
@@ -235,7 +359,7 @@ try {
                 foreach ($loans as $item) {
                     if (($item->person ?? '') !== $person) continue;
                     $left = (int) ($item->amount ?? 0) * (int) ($item->count ?? 0);
-                    foreach ($item->payments ?? [] as $paid) $left -= (int) ($paid->amount ?? 0);
+                    foreach ($item->payments ?? [] as $paid) if (($paid->kind ?? '') !== 'interest-renewal') $left -= (int) ($paid->amount ?? 0);
                     $total += max(0, $left);
                 }
                 return $total;
@@ -262,6 +386,7 @@ try {
                     if (!isset($newPayments[$index]) || $payment != $newPayments[$index]) continue 2;
                 }
                 $payment = $newPayments[count($oldPayments)];
+                if (($payment->kind ?? '') === 'refinance-settlement') continue;
                 if (!is_string($payment->id ?? null)
                     || !preg_match('/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i', $payment->id)
                     || !is_int($payment->amount ?? null) || $payment->amount <= 0
@@ -269,8 +394,8 @@ try {
                     || !is_int($loan->amount ?? null) || $loan->amount <= 0
                     || !is_int($loan->count ?? null) || $loan->count < 1 || $loan->count > 120) continue;
                 $paidBefore = 0;
-                foreach ($oldPayments as $oldPayment) $paidBefore += (int) ($oldPayment->amount ?? 0);
-                $paidAfter = $paidBefore + $payment->amount;
+                foreach ($oldPayments as $oldPayment) if (($oldPayment->kind ?? '') !== 'interest-renewal') $paidBefore += (int) ($oldPayment->amount ?? 0);
+                $paidAfter = $paidBefore + (($payment->kind ?? '') === 'interest-renewal' ? 0 : $payment->amount);
                 if ($paidAfter > $loan->amount * $loan->count) continue;
                 $balance = max(0, $loan->amount * $loan->count - $paidAfter);
                 $person = trim(preg_replace('/[\r\n]+/', ' ', (string) $loan->person));
@@ -286,6 +411,12 @@ try {
                     ? "\n\nCuotas pendientes (".count($pending)."):\n".implode("\n", $pending)
                     : "\n\nNo quedan cuotas pendientes.";
                 $message .= "\nSaldo pendiente de todo el préstamo: ".$money($balance).'. Gracias.';
+                if (($payment->kind ?? '') === 'interest-renewal') {
+                    $message = 'Hola '.$person.', recibimos '.$money($payment->amount).' de interés del préstamo N.º '.($loanIndex + 1)
+                        .' el '.date('d/m/Y', strtotime($payment->date)).'. Este pago no reduce el capital.'
+                        .' Próximo vencimiento: '.date('d/m/Y', strtotime($payment->nextDue))
+                        .', por '.$money($balance).' (el pago de interés no reduce el saldo). Gracias.';
+                }
                 $enqueuePayment->execute([hash('sha256', 'payment:'.$loan->id.':'.$payment->id), $loan->id, $message]);
                 if (empty($renewalsQueued[$loan->person])
                     && $balanceForPerson($oldData->loans ?? [], $loan->person) > 0
@@ -337,6 +468,29 @@ try {
                 $accessNotice = 'disabled';
             }
         }
+        $managedRequestId = null;
+        if (!empty($newRefinancedLoan)) {
+            $clientDni = null;
+            foreach ($request->data->friends as $friend) {
+                if (($friend->person ?? null) === $newRefinancedLoan->person) {
+                    $clientDni = $friend->dni ?? null;
+                    break;
+                }
+            }
+            if (is_string($clientDni) && preg_match('/^\d{8}$/D', $clientDni)) {
+                $pendingRequest = $db->prepare("SELECT id FROM solicitudes_prestamo
+                    WHERE dni=? AND tipo='refinanciar' AND estado='pendiente'
+                    AND prestamo_id=? AND monto_centimos=? AND frecuencia=?
+                    ORDER BY id DESC LIMIT 1 FOR UPDATE");
+                $pendingRequest->execute([$clientDni, $newRefinancedLoan->refinance->fromLoanId,
+                    $newRefinancedLoan->principal, $newRefinancedLoan->frequency]);
+                $managedRequestId = $pendingRequest->fetchColumn() ?: null;
+                if ($managedRequestId !== null) {
+                    $db->prepare("UPDATE solicitudes_prestamo SET estado='atendida', revisado=NOW() WHERE id=?")
+                        ->execute([$managedRequestId]);
+                }
+            }
+        }
         $db->prepare('UPDATE registro SET datos=?, revision=revision+1 WHERE id=1')
             ->execute([json_encode($request->data, JSON_THROW_ON_ERROR)]);
         $db->commit();
@@ -359,7 +513,7 @@ try {
         }
         header('Content-Type: application/json');
         echo json_encode(['revision'=>$request->revision+1,'accessSecret'=>$newAccessSecret,
-            'accessNotice'=>$accessNotice]);
+            'accessNotice'=>$accessNotice,'managedRequestId'=>$managedRequestId]);
         exit;
     }
     $row = $db->query('SELECT datos, revision FROM registro WHERE id=1')->fetch(PDO::FETCH_ASSOC);
