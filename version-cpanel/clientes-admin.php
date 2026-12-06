@@ -226,6 +226,34 @@ try {
         echo json_encode(['ok'=>true]);
         exit;
     }
+    if ($action === 'delete-loan-request') {
+        $id = $input['id'] ?? null;
+        if (!is_int($id) || $id < 1) {
+            http_response_code(400);
+            echo json_encode(['error'=>'Solicitud no válida.']);
+            exit;
+        }
+        $db->beginTransaction();
+        try {
+            $delete = $db->prepare("DELETE FROM solicitudes_prestamo WHERE id=? AND estado='rechazada'");
+            $delete->execute([$id]);
+            if ($delete->rowCount() !== 1) {
+                $db->rollBack();
+                http_response_code(409);
+                echo json_encode(['error'=>'Solo se pueden eliminar solicitudes rechazadas. La solicitud cambió o ya no existe. Actualiza la página.']);
+                exit;
+            }
+            $cancel = $db->prepare("UPDATE whatsapp_outbox SET status='skipped', last_error='Solicitud eliminada'
+                WHERE kind='request' AND loan_id=? AND status='pending'");
+            $cancel->execute(['request:'.$id]);
+            $db->commit();
+        } catch (Throwable $error) {
+            if ($db->inTransaction()) $db->rollBack();
+            throw $error;
+        }
+        echo json_encode(['ok'=>true]);
+        exit;
+    }
     if ($action === 'review') {
         $id = filter_var($input['id'] ?? null, FILTER_VALIDATE_INT);
         $status = $input['estado'] ?? '';

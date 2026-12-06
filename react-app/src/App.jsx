@@ -142,6 +142,8 @@ export default function App() {
   const [analyzingLoanVoucher,setAnalyzingLoanVoucher] = useState(false);
   const loanVoucherInput = useRef(null);
   const [paymentForm,setPaymentForm] = useState(initialPayment);
+  const paymentFormElement = useRef(null);
+  const paymentAmountInput = useRef(null);
   const [paymentText,setPaymentText] = useState('');
   const [editingPayment,setEditingPayment] = useState(null);
   const [scheduleFilter,setScheduleFilter] = useState('today');
@@ -152,6 +154,7 @@ export default function App() {
   const [loanRequests,setLoanRequests] = useState(null);
   const [loanRequestsError,setLoanRequestsError] = useState('');
   const [reviewingRequestId,setReviewingRequestId] = useState(null);
+  const [deletingRequestId,setDeletingRequestId] = useState(null);
   const [analyzingProofId,setAnalyzingProofId] = useState(null);
   const [deletingProofId,setDeletingProofId] = useState(null);
   const [proofConfirm,setProofConfirm] = useState(null);
@@ -225,6 +228,22 @@ export default function App() {
       flash(status==='atendida'?'Solicitud marcada como gestionada.':'Solicitud rechazada.');
     } catch (error) {flash(error.message);}
     finally {setReviewingRequestId(null);}
+  }
+  async function deleteLoanRequest(request) {
+    if (request.estado!=='rechazada' || deletingRequestId!==null || reviewingRequestId!==null) return;
+    if (!confirm('¿Eliminar definitivamente esta solicitud rechazada? Desaparecerá también del historial del cliente y se borrará el QR adjunto a esta solicitud. Esta acción no se puede deshacer.')) return;
+    setDeletingRequestId(Number(request.id));
+    try {
+      const response=await fetch('clientes-admin.php?action=delete-loan-request',{
+        method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':server.token},
+        body:JSON.stringify({id:Number(request.id)}),
+      });
+      const result=await response.json().catch(()=>null);
+      if (!response.ok) throw new Error(result?.error||'No se pudo eliminar la solicitud. Inténtalo de nuevo.');
+      setLoanRequests(items=>items.filter(item=>Number(item.id)!==Number(request.id)));
+      flash('Solicitud rechazada eliminada.');
+    } catch (error) {flash(error.message);}
+    finally {setDeletingRequestId(null);}
   }
   async function reviewProof(proof,status) {
     try {
@@ -509,7 +528,7 @@ export default function App() {
     await commit({...data,friends:friends.map(friend=>({...friend,whatsappConsent:true}))},'Autorización actualizada para todos los clientes.');
   }
   function clearPayment() {setEditingPayment(null);setPaymentForm(initialPayment());setPaymentText('');}
-  function editPayment(row) {if (row.loan.payments.some(isRefinanceSettlement)) return flash('Los abonos de un préstamo refinanciado no se pueden modificar por separado.');if (row.loan.payments.slice(row.loan.payments.indexOf(row.payment)+1).some(isInterestRenewal)) return flash('Para corregir este abono, elimina primero las renovaciones posteriores.');if (isInterestRenewal(row.payment)) return flash('Para corregir una renovación, elimina primero los movimientos posteriores y esa renovación; luego vuelve a registrarla.');setEditingPayment(row);setPaymentForm({loanId:row.loan.id,amount:String(row.payment.amount/100),date:row.payment.date});setPaymentText(loanLabel(row.loan,loans.indexOf(row.loan)));location.hash='pagos';}
+  function editPayment(row) {if (row.loan.payments.some(isRefinanceSettlement)) return flash('Los abonos de un préstamo refinanciado no se pueden modificar por separado.');if (row.loan.payments.slice(row.loan.payments.indexOf(row.payment)+1).some(isInterestRenewal)) return flash('Para corregir este abono, elimina primero las renovaciones posteriores.');if (isInterestRenewal(row.payment)) return flash('Para corregir una renovación, elimina primero los movimientos posteriores y esa renovación; luego vuelve a registrarla.');setEditingPayment(row);setPaymentForm({loanId:row.loan.id,amount:String(row.payment.amount/100),date:row.payment.date});setPaymentText(loanLabel(row.loan,loans.indexOf(row.loan)));location.hash='pagos';requestAnimationFrame(()=>{paymentFormElement.current?.scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});paymentAmountInput.current?.focus({preventScroll:true});});}
   async function savePayment(event) {
     event.preventDefault();
     const loan=loans.find(item=>item.id===paymentForm.loanId);
@@ -666,7 +685,7 @@ export default function App() {
         <label>Fecha de la primera cuota pendiente<input type="date" min="1900-01-01" max="2200-12-31" required value={loanForm.first} onChange={event=>changeLoan('first',event.target.value)}/></label>
         <p className="muted">{loanForm.amount&&loanForm.count?`Total de las cuotas: ${money(cents(loanForm.amount)*Number(loanForm.count))}`:''}</p><div className="buttons"><button disabled={saving||analyzingLoanVoucher||Boolean(loanVoucherError)||Boolean(selectedRefinanceLoan&&transferAmount<=0)}>{selectedRefinanceLoan?'Guardar refinanciamiento':'Guardar préstamo'}</button>{editingLoan&&<button type="button" className="secondary" onClick={resetLoan}>Cancelar edición</button>}</div>
       </form></section>}
-      {route==='pagos'&&<section><h2>Registrar abono</h2><form onSubmit={savePayment}>
+      {route==='pagos'&&<section><h2>Registrar abono</h2><form ref={paymentFormElement} onSubmit={savePayment}>
         <label>Préstamo<input list="payable-loans" required disabled={Boolean(editingPayment)} value={paymentText} placeholder="Escribe el nombre o número del préstamo" onChange={event=>{setPaymentText(event.target.value);setPaymentForm(form=>({...form,loanId:payable.find(option=>option.label===event.target.value)?.loan.id??'',kind:'regular'}));}}/></label><datalist id="payable-loans">{payable.map(option=><option key={option.loan.id} value={option.label}/>)}</datalist>
         {!editingPayment&&<>
           <label>Tipo de pago<select value={paymentForm.kind??'regular'} disabled={!selectedPaymentLoan} onChange={event=>{const kind=event.target.value;setPaymentForm(form=>({...form,kind,amount:kind==='interest-renewal'?String(renewalAmount(selectedPaymentLoan)/100):''}));}}><option value="regular">Abono normal</option><option value="interest-renewal" disabled={!canRenewInterest(selectedPaymentLoan)}>Pagar solo interés y renovar {selectedPaymentLoan?.frequency==='week'?'una semana':'un mes'}</option></select></label>
@@ -674,7 +693,7 @@ export default function App() {
           {selectedPaymentLoan?.type==='old'&&!canRenewInterest(selectedPaymentLoan)&&!selectedPaymentLoan.payments.length&&<button type="button" className="secondary" onClick={()=>openLoan(selectedPaymentLoan)}>Revisar datos del préstamo</button>}
         </>}
         {paymentForm.kind==='interest-renewal'&&canRenewInterest(selectedPaymentLoan)&&<p className="muted">Este pago no reduce el capital. {validDate(paymentForm.date)&&<>Nuevo vencimiento: {dateFormat(renewalDue(selectedPaymentLoan,paymentForm.date))}, cuota de {money(selectedPaymentLoan.amount)}. Saldo pendiente: {money(remaining(selectedPaymentLoan))}. {isWeeklyExtension(selectedPaymentLoan)&&'Las cuotas pendientes se desplazan una semana desde su vencimiento actual; las pagadas conservan sus fechas.'}</>}</p>}
-        <label>Monto recibido (S/)<input type="number" min=".01" step=".01" max="100000000" required value={paymentForm.amount} onChange={event=>setPaymentForm(form=>({...form,amount:event.target.value}))}/></label>
+        <label>Monto recibido (S/)<input ref={paymentAmountInput} type="number" min=".01" step=".01" max="100000000" required value={paymentForm.amount} onChange={event=>setPaymentForm(form=>({...form,amount:event.target.value}))}/></label>
         <label>Fecha de recepción<input type="date" min="1900-01-01" max={current} required value={paymentForm.date} onChange={event=>setPaymentForm(form=>({...form,date:event.target.value}))}/></label>
         <div className="buttons"><button disabled={saving||!payable.length}>{editingPayment?'Guardar cambios':paymentForm.kind==='interest-renewal'?'Guardar interés y renovar':'Guardar abono'}</button>{editingPayment&&<button type="button" className="secondary" onClick={clearPayment}>Cancelar edición</button>}</div></form>
         <p><small>Los abonos se aplican a las cuotas más antiguas primero. Puedes registrar pagos parciales o adelantados.</small></p>
@@ -694,17 +713,17 @@ export default function App() {
           })} emptyText="Todavía no hay capturas recibidas."/>
       </section>}
       {route==='solicitudes'&&<section><h2>Solicitudes de préstamos</h2><p className="muted">Comprueba el saldo actual y acuerda las condiciones con el cliente. Para refinanciar, ve a Préstamos, selecciona al cliente y el préstamo que se compensará. Adjunta el comprobante por la diferencia transferida y marca la solicitud como gestionada después de guardar.</p>
-        {!server?<p>Las solicitudes están disponibles en la versión del servidor.</p>:loanRequestsError?<p role="alert">{loanRequestsError}</p>:loanRequests===null?<p role="status">Cargando solicitudes…</p>:loanRequests.length===0?<p>No hay solicitudes registradas.</p>:<div className="loan-request-list">{loanRequests.map(request=>{
+        {!server?<p>Las solicitudes están disponibles en la versión del servidor.</p>:loanRequestsError?<p role="alert">{loanRequestsError}</p>:loanRequests===null?<p role="status">Cargando solicitudes…</p>:<Table className="loan-requests-table" headers={['Fecha','Cliente','Solicitud','Monto solicitado','Depósito','Refinanciamiento','Estado','Acciones']} rows={loanRequests.map(request=>{
           const loan=loans.find(item=>item.id===request.prestamo_id);
-          return <article key={request.id} className="loan-request-card">
-            <div className="section-head"><h3>{request.nombre_cliente} · {request.tipo==='nuevo'?'Nuevo préstamo':'Refinanciamiento'}</h3><strong>{request.estado==='pendiente'?'Pendiente':request.estado==='atendida'?'Gestionada':'Rechazada'}</strong></div>
-            <p className="muted">DNI {request.dni} · {request.creado?.slice(0,10).split('-').reverse().join('/')} · {request.creado?.slice(11,16)}</p>
-            <div className="loan-request-details"><span>Monto solicitado: <strong>{money(Number(request.monto_centimos))}</strong></span><span>Tipo de pago: <strong>{request.frecuencia==='week'?'Semanal':request.frecuencia==='month'?'Mensual':'No indicado'}</strong></span><span>Depósito solicitado: <strong>{request.deposito_medio==='yape'?'Yape':request.deposito_medio==='plin'?'Plin':'No indicado'}</strong></span>{Number(request.tiene_qr)===1&&<a href={`clientes-admin.php?action=request-qr&id=${encodeURIComponent(request.id)}`} target="_blank" rel="noopener noreferrer">Ver QR para el depósito</a>}
-              {request.tipo==='refinanciar'&&<><span>Saldo al solicitar: <strong>{money(Number(request.saldo_descontar_centimos))}</strong></span><span>Diferencia estimada: <strong>{money(Number(request.diferencia_centimos))}</strong></span><span>Préstamo: <strong>{loan?`N.º ${loans.indexOf(loan)+1}`:request.prestamo_id}</strong></span>{loan&&<span>Saldo actual: <strong>{money(remaining(loan))}</strong></span>}</>}
-            </div>
-            {request.estado==='pendiente'&&<div className="buttons loan-request-actions">{request.tipo==='refinanciar'&&<button type="button" onClick={()=>startRefinanceRequest(request)}>Registrar refinanciamiento</button>}<button type="button" className="secondary" disabled={reviewingRequestId===Number(request.id)} onClick={()=>reviewLoanRequest(request,'atendida')}>Marcar como gestionada</button><button type="button" className="danger-soft" disabled={reviewingRequestId===Number(request.id)} onClick={()=>reviewLoanRequest(request,'rechazada')}>Rechazar</button></div>}
-          </article>;
-        })}</div>}
+          return [<span key="fecha">{request.creado?.slice(0,10).split('-').reverse().join('/') || '—'}<small className="loan-request-secondary">{request.creado?.slice(11,16)}</small></span>,
+            <span key="cliente"><strong>{request.nombre_cliente}</strong><small className="loan-request-secondary">DNI {request.dni}</small></span>,
+            <span key="tipo">{request.tipo==='nuevo'?'Nuevo préstamo':'Refinanciamiento'}<small className="loan-request-secondary">{request.frecuencia==='week'?'Semanal':request.frecuencia==='month'?'Mensual':'Frecuencia no indicada'}</small></span>,
+            money(Number(request.monto_centimos)),
+            <span key="deposito">{request.deposito_medio==='yape'?'Yape':request.deposito_medio==='plin'?'Plin':'No indicado'}{Number(request.tiene_qr)===1&&<small className="loan-request-secondary"><a href={`clientes-admin.php?action=request-qr&id=${encodeURIComponent(request.id)}`} target="_blank" rel="noopener noreferrer">Ver QR</a></small>}</span>,
+            request.tipo==='refinanciar'?<span key="refinanciamiento">Préstamo {loan?`N.º ${loans.indexOf(loan)+1}`:request.prestamo_id||'—'}<small className="loan-request-secondary">Saldo al solicitar: {money(Number(request.saldo_descontar_centimos))}</small><small className="loan-request-secondary">Diferencia: {money(Number(request.diferencia_centimos))}</small>{loan&&<small className="loan-request-secondary">Saldo actual: {money(remaining(loan))}</small>}</span>:'—',
+            request.estado==='pendiente'?'Pendiente':request.estado==='atendida'?'Gestionada':'Rechazada',
+            request.estado==='pendiente'?<div className="buttons loan-request-actions" key={request.id}>{request.tipo==='refinanciar'&&<button type="button" disabled={reviewingRequestId!==null||deletingRequestId!==null} onClick={()=>startRefinanceRequest(request)}>Registrar refinanciamiento</button>}<button type="button" className="secondary" disabled={reviewingRequestId!==null||deletingRequestId!==null} onClick={()=>reviewLoanRequest(request,'atendida')}>Marcar como gestionada</button><button type="button" className="danger-soft" disabled={reviewingRequestId!==null||deletingRequestId!==null} onClick={()=>reviewLoanRequest(request,'rechazada')}>Rechazar</button></div>:request.estado==='rechazada'?<button type="button" key={request.id} className="danger-soft" disabled={deletingRequestId!==null||reviewingRequestId!==null} onClick={()=>deleteLoanRequest(request)}>{deletingRequestId===Number(request.id)?'Eliminando…':'Eliminar'}</button>:'—'];
+        })} emptyText="No hay solicitudes registradas."/>}
       </section>}
       {route==='morosidad'&&<section><h2>Morosidad</h2><p>Saldo vencido <strong>{money(sum(overdue,item=>item.left))}</strong></p><Table headers={['Cliente','Cuotas vencidas','Vencimiento más antiguo','Saldo vencido']} rows={[...overdue.reduce((groups,item)=>{const group=groups.get(item.loan.person)??{count:0,total:0,first:item.date};group.count++;group.total+=item.left;groups.set(item.loan.person,group);return groups;},new Map())].map(([person,group])=>[person,group.count,dateFormat(group.first),money(group.total)])} emptyText="No hay cuotas vencidas."/></section>}
       {route==='reportes'&&<section className="loan-list" aria-label="Detalle de préstamos">

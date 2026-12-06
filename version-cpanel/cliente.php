@@ -547,6 +547,12 @@ input[type=file]::file-selector-button{border:0;border-radius:7px;background:#e3
 .proof-list small{display:block;color:var(--muted);font-size:12px}
 .proof-list .proof-side{display:flex;align-items:center;gap:10px;flex-wrap:wrap;justify-content:flex-end}
 .proof-link{display:inline-block;color:var(--green-dark);font-size:13px;font-weight:750;text-decoration:underline}
+.capture-preview{box-sizing:border-box;width:min(720px,calc(100vw - 24px));max-width:none;max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px);padding:16px;border:1px solid var(--line);border-radius:16px;background:#fff;box-shadow:0 12px 36px #102b3440}
+.capture-preview::backdrop{background:#102b34b8}
+.capture-preview-header{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:12px}
+.capture-preview-header h2{margin:0}
+.capture-preview-close{border:0;border-radius:9px;padding:9px 14px;background:var(--green);color:#fff;font:inherit;font-weight:750;cursor:pointer}
+.capture-preview img{display:block;max-width:100%;max-height:calc(100vh - 104px);max-height:calc(100dvh - 104px);width:auto;height:auto;margin:auto;object-fit:contain}
 .empty{padding:14px;border-radius:11px;background:#f7faf9;color:var(--muted);font-size:13px}
 .login-wrap{max-width:430px;margin:9vh auto 0}
 .login-wrap .panel{padding:28px}
@@ -730,7 +736,7 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <ul class="proof-list">
     <?php foreach ($proofs as $proof): ?>
     <?php $status = (string) $proof['estado']; $statusClass = in_array($status, ['verificado','auto_ia'], true) ? 'badge-approved' : ($status === 'rechazado' ? 'badge-rejected' : 'badge-pending'); ?>
-    <li><div><strong><?= $money((int) $proof['monto_centimos']) ?></strong><small><?= ($proof['tipo_pago'] ?? '') === 'interest-renewal' ? 'Interés y renovación' : 'Abono normal' ?></small><small><?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></small></div><div class="proof-side"><span class="badge <?= $statusClass ?>"><?= $escape($status === 'auto_ia' ? 'Registrado por IA' : ucfirst($status)) ?></span><a class="proof-link" href="cliente.php?imagen_enviada=<?= (int) $proof['id'] ?>" target="_blank" rel="noopener noreferrer">Ver captura</a><a class="proof-link" href="cliente.php?imagen_enviada=<?= (int) $proof['id'] ?>&amp;descargar=1">Descargar</a></div></li>
+    <li><div><strong><?= $money((int) $proof['monto_centimos']) ?></strong><small><?= ($proof['tipo_pago'] ?? '') === 'interest-renewal' ? 'Interés y renovación' : 'Abono normal' ?></small><small><?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></small></div><div class="proof-side"><span class="badge <?= $statusClass ?>"><?= $escape($status === 'auto_ia' ? 'Registrado por IA' : ucfirst($status)) ?></span><a class="proof-link" href="cliente.php?imagen_enviada=<?= (int) $proof['id'] ?>" target="_blank" rel="noopener noreferrer" data-capture-preview>Ver captura</a><a class="proof-link" href="cliente.php?imagen_enviada=<?= (int) $proof['id'] ?>&amp;descargar=1">Descargar</a></div></li>
     <?php endforeach; ?>
   </ul>
 </section>
@@ -743,7 +749,7 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
   <?php else: ?><ul class="proof-list">
     <?php foreach ($receivedProofs as $proof): ?>
     <?php $imageUrl = 'cliente.php?imagen_recibida='.(int) $proof['id']; ?>
-    <li><div><strong><?= $money((int) $proof['monto_centimos']) ?></strong><small><?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></small></div><div class="proof-side"><a class="proof-link" href="<?= $escape($imageUrl) ?>" target="_blank" rel="noopener noreferrer">Ver captura</a><a class="proof-link" href="<?= $escape($imageUrl) ?>&amp;descargar=1">Descargar</a></div></li>
+    <li><div><strong><?= $money((int) $proof['monto_centimos']) ?></strong><small><?= $escape((new DateTimeImmutable($proof['creado']))->format('d/m/Y · H:i')) ?></small></div><div class="proof-side"><a class="proof-link" href="<?= $escape($imageUrl) ?>" target="_blank" rel="noopener noreferrer" data-capture-preview>Ver captura</a><a class="proof-link" href="<?= $escape($imageUrl) ?>&amp;descargar=1">Descargar</a></div></li>
     <?php endforeach; ?>
   </ul><?php endif; ?>
 </section>
@@ -774,5 +780,6 @@ footer{text-align:center;color:#81959b;font-size:11px;margin-top:22px}
 </section>
 <?php endif; ?>
 <?php endif; ?>
+<?php if ($authenticated): ?><dialog class="capture-preview" data-capture-dialog aria-labelledby="capture-preview-title"><div class="capture-preview-header"><h2 id="capture-preview-title">Captura del comprobante</h2><button type="button" class="capture-preview-close" data-capture-close>Cerrar</button></div><img data-capture-image alt="Captura de Yape o Plin"></dialog><?php endif; ?>
 <footer>Tus datos y comprobantes son privados.</footer>
 </main><script src="cliente-upload.js?v=<?= (int) filemtime(__DIR__.'/cliente-upload.js') ?>" defer></script></body></html>

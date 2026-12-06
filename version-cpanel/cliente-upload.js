@@ -1,4 +1,17 @@
 const yapeForm = document.querySelector('[data-yape-upload]');
+const captureDialog = document.querySelector('[data-capture-dialog]');
+if (captureDialog && typeof captureDialog.showModal === 'function') {
+  const captureImage = captureDialog.querySelector('[data-capture-image]');
+  document.querySelectorAll('[data-capture-preview]').forEach((link) => {
+    link.addEventListener('click', (event) => {
+      event.preventDefault();
+      captureImage.src = link.href;
+      captureDialog.showModal();
+    });
+  });
+  captureDialog.querySelector('[data-capture-close]').addEventListener('click', () => captureDialog.close());
+  captureDialog.addEventListener('close', () => captureImage.removeAttribute('src'));
+}
 const refinanceLoan = document.querySelector('[data-refinance-loan]');
 const refinanceAmount = document.querySelector('[data-refinance-amount]');
 const refinanceResult = document.querySelector('[data-refinance-result]');

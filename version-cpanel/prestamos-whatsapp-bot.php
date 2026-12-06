@@ -3,10 +3,43 @@ declare(strict_types=1);
 
 require_once __DIR__.'/prestamos-yape-service.php';
 
+function botNormalize(string $value): string {
+    $value = strtr($value, ['á'=>'a', 'é'=>'e', 'í'=>'i', 'ó'=>'o', 'ú'=>'u',
+        'Á'=>'a', 'É'=>'e', 'Í'=>'i', 'Ó'=>'o', 'Ú'=>'u']);
+    $collapsed = preg_replace('/\s+/u', ' ', $value);
+    $normalized = strtolower(trim($collapsed ?? $value));
+    return preg_replace('/^[¿¡]+\s*|\s*[?!]+$/u', '', $normalized) ?? $normalized;
+}
+
 function botMoney(string $value): int {
-    if (!preg_match('/^\d{1,8}(?:[.,]\d{1,2})?$/D', $value)) return 0;
+    $value = botNormalize($value);
+    if (strlen($value) > 100 || !preg_match('/^(?:(?:ya\s+)?(?:pague|pago|abone|envie|mande|deposite|solicito|quiero|necesito)\s+|(?:el|mi)\s+(?:monto|pago|abono)\s+(?:es|fue|de)\s+)?(?:s\/\s*)?(\d{1,8}(?:[.,]\d{1,2})?)\s*(?:sol(?:es)?|pen)?(?:\s+por\s+(?:yape|plin))?$/D', $value, $match)) return 0;
+    $value = $match[1];
     $parts = preg_split('/[.,]/', $value);
     return (int) $parts[0] * 100 + (int) str_pad($parts[1] ?? '0', 2, '0');
+}
+
+function botChoice(string $input): ?int {
+    return preg_match('/^(?:(?:el|la)\s+)?(?:(?:prestamo|opcion|numero)\s+)?([1-9]\d?)$/D', $input, $match)
+        ? (int) $match[1] : null;
+}
+
+function botHelp(string $step, array $active): string {
+    if ($step === 'proof_loan' || $step === 'refi_loan') {
+        return "Responde con el número del préstamo, por ejemplo «1» o «préstamo 1»:\n"
+            .botLoanChoices($active)."\nEscribe CANCELAR para volver al menú.";
+    }
+    if ($step === 'proof_amount') {
+        return 'Dime cuánto pagaste. Puedes escribir «20», «20 soles» o «pagué S/ 20». Después te pediré la captura. Escribe CANCELAR para volver al menú.';
+    }
+    if ($step === 'request_amount') {
+        return 'Dime el monto total del préstamo que deseas solicitar, por ejemplo «100 soles». Si refinancias, debe superar lo que aún debes. Escribe CANCELAR para volver al menú.';
+    }
+    if ($step === 'request_frequency') return '¿Prefieres pagar cada semana o cada mes? Responde «semanal» o «mensual». Escribe CANCELAR para volver al menú.';
+    if ($step === 'request_medium') return '¿Dónde quieres recibir el dinero? Responde «Yape» o «Plin». Escribe CANCELAR para volver al menú.';
+    if ($step === 'qr_image') return 'Envíame una imagen JPG o PNG de tu QR para recibir el dinero. Debe pesar menos de 2 MB. Escribe CANCELAR para volver al menú.';
+    if ($step === 'proof_image') return 'Envíame la captura de tu pago por Yape o Plin como imagen JPG o PNG, de hasta 4 MB. Escribe CANCELAR para volver al menú.';
+    return "Hola. Puedo ayudarte con estas opciones:\n1. Enviar comprobante de Yape o Plin\n2. Solicitar préstamo\n3. Refinanciar préstamo\nResponde con el número o escribe lo que quieres hacer.";
 }
 
 function botImage(array $message, array $config): ?array {
@@ -178,12 +211,22 @@ function botSaveProof(PDO $db, array $config, array $data, array $client,
 function botProcess(PDO $db, array $config, array $message, array $client, string $step,
     array $payload, array $data): array {
     $body = $message['messageBody'] ?? '';
-    $input = is_string($body) ? strtolower(trim($body)) : '';
+    $input = is_string($body) ? botNormalize($body) : '';
     $imageMessage = isset($message['message']['imageMessage']);
     $active = botActiveLoans($data, $client['person']);
-    if (in_array($input, ['hola', 'menu', 'menú', 'cancelar'], true)) {
+    if (in_array($input, ['hola', 'menu', 'cancelar', 'inicio'], true)) {
         $db->prepare('DELETE FROM whatsapp_bot_media WHERE phone=?')->execute([$client['phone']]);
         $step = 'menu';
+        $payload = [];
+    }
+    if (in_array($input, ['ayuda', 'no entiendo', 'que hago', 'como funciona'], true)) {
+        return $step === 'closed' ? ['menu', [], botHelp('menu', $active)]
+            : [$step, $payload, botHelp($step, $active)];
+    }
+    if (in_array($input, ['saldo', 'cuanto debo', 'cuanto me falta', 'mi deuda', 'mis prestamos', 'ver mis prestamos'], true)) {
+        $balances = $active ? "Estos son tus préstamos con saldo pendiente:\n".botLoanChoices($active)
+            : 'No tienes préstamos con saldo pendiente.';
+        return [$step, $payload, $balances."\nPara ver las fechas y cuotas, entra a https://prestamos.dadtvplay.com/cliente.php. Escribe MENÚ para otra operación."];
     }
     if ($imageMessage && !in_array($step, ['qr_image', 'proof_image'], true)) {
         if (!$active) return ['closed', [], 'No tienes préstamos activos para enviar un comprobante.'];
@@ -197,37 +240,60 @@ function botProcess(PDO $db, array $config, array $message, array $client, strin
     }
     if ($step === 'closed') return ['closed', [], null];
     if ($step === 'menu') {
-        if ($input === '1' || str_contains($input, 'comprobante') || str_contains($input, 'yape')) {
-            return $active ? ['proof_loan', [], "Elige el préstamo para tu comprobante:\n".botLoanChoices($active)]
-                : ['menu', [], 'No tienes préstamos activos para enviar un comprobante.'];
-        }
-        if ($input === '2' || str_contains($input, 'solicitar')) {
-            return count($active) < 2 ? ['request_amount', ['kind'=>'nuevo'], '¿Qué monto total solicitas? Escribe solo el número en soles.']
-                : ['menu', [], 'Ya tienes dos préstamos activos.'];
-        }
         if ($input === '3' || str_contains($input, 'refinanc') || str_contains($input, 'renovar')) {
-            return $active ? ['refi_loan', [], "Elige el préstamo a refinanciar:\n".botLoanChoices($active)]
-                : ['menu', [], 'No tienes préstamos activos para refinanciar.'];
+            return $active ? ['refi_loan', [], "Te ayudo con el refinanciamiento. ¿Qué préstamo quieres renovar?\n".botLoanChoices($active)]
+                : ['menu', [], 'No tienes préstamos activos para refinanciar. Puedes responder 2 para solicitar uno nuevo.'];
         }
-        return ['menu', [], "Hola. Responde con una opción:\n1. Enviar comprobante de Yape o Plin\n2. Solicitar préstamo\n3. Refinanciar préstamo"];
+        if ($input === '2' || str_contains($input, 'solicitar') || str_contains($input, 'nuevo prestamo')
+            || str_contains($input, 'quiero un prestamo') || str_contains($input, 'necesito un prestamo')) {
+            return count($active) < 2 ? ['request_amount', ['kind'=>'nuevo'], 'Claro. ¿Qué monto total deseas solicitar? Puedes escribir «100 soles».']
+                : ['menu', [], 'Ya tienes dos préstamos activos. Si quieres renovar uno, responde 3.'];
+        }
+        if ($input === '1' || str_contains($input, 'comprobante') || str_contains($input, 'yape')
+            || str_contains($input, 'plin') || str_contains($input, 'pague')
+            || str_contains($input, 'pagar') || str_contains($input, 'pago')
+            || str_contains($input, 'abono')) {
+            return $active ? ['proof_loan', [], "Claro, te ayudo a registrar tu pago. ¿A cuál préstamo corresponde?\n".botLoanChoices($active)."\nResponde con su número."]
+                : ['menu', [], 'No tienes préstamos activos para enviar un comprobante. Si necesitas otro préstamo, responde 2.'];
+        }
+        return ['menu', [], botHelp('menu', $active)];
     }
     if ($step === 'proof_loan' || $step === 'refi_loan') {
-        $selected = ctype_digit($input) ? ($active[(int) $input - 1] ?? null) : null;
-        if (!$selected) return [$step, $payload, "Elige un número de la lista:\n".botLoanChoices($active)];
+        $choice = botChoice($input);
+        $selected = $choice === null ? null : ($active[$choice - 1] ?? null);
+        if (!$selected) return [$step, $payload, 'No encontré ese préstamo. '.botHelp($step, $active)];
         if ($step === 'proof_loan') {
             $proofPayload = ['loan'=>$selected['id']];
             if (!empty($payload['image_first'])) {
                 $proofPayload['image_first'] = true;
                 $proofPayload['uploaded_at'] = $payload['uploaded_at'];
             }
-            return ['proof_amount', $proofPayload, '¿Cuánto pagaste? Escribe el monto en soles.'];
+            return ['proof_amount', $proofPayload, '¿Cuánto pagaste? Puedes escribir «20», «20 soles» o «pagué S/ 20».'];
         }
         return ['request_amount', ['kind'=>'refinanciar', 'loan'=>$selected['id']],
             'Saldo actual S/ '.number_format($selected['balance']/100, 2).'. ¿Cuál será el monto total del nuevo préstamo?'];
     }
     if ($step === 'proof_amount' || $step === 'request_amount') {
+        if ($step === 'request_amount' && preg_match('/^(?:ya\s+)?(?:pague|pago|abone|envie|mande|deposite)\b/u', $input)) {
+            return [$step, $payload, 'Parece que me hablas de un pago. Para enviar su comprobante, escribe CANCELAR y luego responde 1. Si quieres un préstamo, dime el monto total que solicitas.'];
+        }
+        if ($step === 'proof_amount' && preg_match('/^(?:solicito|quiero|necesito)\b/u', $input)) {
+            return [$step, $payload, 'Aquí necesito el monto que ya pagaste. Si deseas solicitar un préstamo, escribe CANCELAR y luego responde 2.'];
+        }
         $amount = botMoney($input);
-        if ($amount < 1) return [$step, $payload, 'Escribe un monto válido en soles, por ejemplo 120.50.'];
+        if ($amount < 1) return [$step, $payload, 'No pude entender el monto. '.botHelp($step, $active)];
+        if ($step === 'request_amount' && ($payload['kind'] ?? '') === 'refinanciar') {
+            foreach ($active as $loan) {
+                if ($loan['id'] === ($payload['loan'] ?? '')) {
+                    if ($amount <= $loan['balance']) {
+                        return [$step, $payload, 'Para refinanciar, el nuevo préstamo debe superar tu saldo de S/ '
+                            .number_format($loan['balance']/100, 2).'. Indica un monto mayor, por ejemplo «'
+                            .number_format(($loan['balance'] + 10000)/100, 2, '.', '').' soles».'];
+                    }
+                    break;
+                }
+            }
+        }
         $payload['amount'] = $amount;
         if ($step === 'proof_amount') {
             if (!empty($payload['image_first'])) {
@@ -239,25 +305,29 @@ function botProcess(PDO $db, array $config, array $message, array $client, strin
                 $db->prepare('DELETE FROM whatsapp_bot_media WHERE phone=?')->execute([$client['phone']]);
                 return ['closed', [], $reply];
             }
-            return ['proof_image', $payload, 'Ahora envía la captura de Yape o Plin como imagen.'];
+            return ['proof_image', $payload, 'Gracias. Ahora envíame la captura de ese pago por Yape o Plin como imagen.'];
         }
-        return ['request_frequency', $payload, '¿Cómo pagarás? Responde 1 para semanal o 2 para mensual.'];
+        return ['request_frequency', $payload, '¿Cómo prefieres pagar? Responde «semanal» o «mensual» (también puedes escribir 1 o 2).'];
     }
     if ($step === 'request_frequency') {
-        if (!in_array($input, ['1','2'], true)) return [$step, $payload, 'Responde 1 para semanal o 2 para mensual.'];
-        $payload['frequency'] = $input === '1' ? 'week' : 'month';
-        return ['request_medium', $payload, '¿Dónde recibirás el desembolso? Responde 1 para Yape o 2 para Plin.'];
+        if (!in_array($input, ['1', '2', 'semanal', 'mensual', 'cada semana', 'cada mes'], true)) {
+            return [$step, $payload, 'No entendí la frecuencia. '.botHelp($step, $active)];
+        }
+        $payload['frequency'] = in_array($input, ['1', 'semanal', 'cada semana'], true) ? 'week' : 'month';
+        return ['request_medium', $payload, '¿Quieres recibir el dinero por Yape o por Plin? Responde con el nombre (o 1 para Yape, 2 para Plin).'];
     }
     if ($step === 'request_medium') {
-        if (!in_array($input, ['1','2'], true)) return [$step, $payload, 'Responde 1 para Yape o 2 para Plin.'];
-        $payload['medium'] = $input === '1' ? 'yape' : 'plin';
+        if (!in_array($input, ['1', '2', 'yape', 'plin', 'por yape', 'por plin'], true)) {
+            return [$step, $payload, 'No entendí dónde quieres recibir el dinero. '.botHelp($step, $active)];
+        }
+        $payload['medium'] = in_array($input, ['1', 'yape', 'por yape'], true) ? 'yape' : 'plin';
         $qr = $db->prepare('SELECT 1 FROM cliente_qr WHERE dni=? AND medio=?');
         $qr->execute([$client['dni'], $payload['medium']]);
         if (!$qr->fetchColumn()) return ['qr_image', $payload, 'Envía tu código QR de '.ucfirst($payload['medium']).' como imagen.'];
         return ['closed', [], botSaveRequest($db, $data, $client, $payload)];
     }
     if ($step === 'qr_image' || $step === 'proof_image') {
-        if (!$imageMessage) return [$step, $payload, 'Envía una imagen JPG o PNG. Escribe CANCELAR para volver al menú.'];
+        if (!$imageMessage) return [$step, $payload, botHelp($step, $active)];
         $file = botImage($message, $config);
         if (!$file) return [$step, $payload, 'No pude leer la imagen. Envía otra captura JPG o PNG de hasta 4 MB.'];
         if ($step === 'qr_image') {
