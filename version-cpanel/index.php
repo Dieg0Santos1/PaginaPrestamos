@@ -469,7 +469,36 @@ try {
             }
         }
         $managedRequestId = null;
-        if (!empty($newRefinancedLoan)) {
+        if (isset($request->loan_request_id)) {
+            $requestId = $request->loan_request_id;
+            $pendingRequest = $db->prepare('SELECT id, dni, tipo, estado, prestamo_id FROM solicitudes_prestamo WHERE id=? FOR UPDATE');
+            $pendingRequest->execute([is_int($requestId) ? $requestId : 0]);
+            $application = $pendingRequest->fetch(PDO::FETCH_ASSOC);
+            $oldSnapshot = json_decode($previous['datos'], false, 512, JSON_THROW_ON_ERROR);
+            $existingIds = array_fill_keys(array_map(static fn ($loan) => $loan->id, $oldSnapshot->loans), true);
+            $createdLoans = array_values(array_filter($request->data->loans,
+                static fn ($loan) => !isset($existingIds[$loan->id])));
+            $createdLoan = count($createdLoans) === 1 ? $createdLoans[0] : null;
+            $owners = $application ? array_values(array_filter($request->data->friends,
+                static fn ($friend) => ($friend->dni ?? '') === $application['dni'])) : [];
+            $matches = is_int($requestId) && $requestId > 0 && empty($request->restore)
+                && $application && $application['estado'] === 'pendiente'
+                && $createdLoan && ($createdLoan->type ?? '') === 'new'
+                && count($owners) === 1 && $createdLoan->person === $owners[0]->person
+                && (($application['tipo'] === 'nuevo' && !isset($createdLoan->refinance))
+                    || ($application['tipo'] === 'refinanciar'
+                        && ($createdLoan->refinance->fromLoanId ?? null) === $application['prestamo_id']));
+            if (!$matches) {
+                $db->rollBack();
+                http_response_code(409);
+                header('Content-Type: application/json; charset=utf-8');
+                echo json_encode(['error'=>'La solicitud ya fue gestionada o no corresponde al préstamo. Recarga Solicitudes y revisa los datos.']);
+                exit;
+            }
+            $managedRequestId = $requestId;
+            $db->prepare("UPDATE solicitudes_prestamo SET estado='atendida', revisado=NOW() WHERE id=?")
+                ->execute([$managedRequestId]);
+        } elseif (!empty($newRefinancedLoan)) {
             $clientDni = null;
             foreach ($request->data->friends as $friend) {
                 if (($friend->person ?? null) === $newRefinancedLoan->person) {

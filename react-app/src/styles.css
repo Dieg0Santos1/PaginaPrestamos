@@ -143,3 +143,5 @@
 .refinance-summary{padding:14px 16px;border:1px solid #b7d9d0;border-radius:10px;background:#edf8f4;line-height:1.7}
 .refinance-summary strong{color:#075c4c}
 .refinance-summary [role="alert"]{display:block;color:#932e29;font-weight:700}
+nav a{display:flex;align-items:center;justify-content:space-between;gap:10px}
+.nav-request-count{display:inline-flex;align-items:center;justify-content:center;flex-shrink:0;min-width:24px;height:24px;padding:0 7px;border-radius:999px;background:#b83232;color:#fff;font-size:12px;font-weight:750;line-height:1}

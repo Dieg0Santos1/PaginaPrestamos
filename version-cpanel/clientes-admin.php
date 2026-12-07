@@ -67,6 +67,11 @@ try {
         echo json_encode($rows, JSON_THROW_ON_ERROR);
         exit;
     }
+    if ($action === 'loan-request-count' && $_SERVER['REQUEST_METHOD'] === 'GET') {
+        $count = (int) $db->query("SELECT COUNT(*) FROM solicitudes_prestamo WHERE estado='pendiente'")->fetchColumn();
+        echo json_encode(['pending'=>$count], JSON_THROW_ON_ERROR);
+        exit;
+    }
     if ($action === 'loan-requests' && $_SERVER['REQUEST_METHOD'] === 'GET') {
         $rows = $db->query("SELECT id, dni, nombre_cliente, tipo, frecuencia, prestamo_id, monto_centimos,
             saldo_descontar_centimos, diferencia_centimos, deposito_medio,

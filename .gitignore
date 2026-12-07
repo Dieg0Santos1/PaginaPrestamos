@@ -7,3 +7,6 @@ prestamos-*.json
 # Archivos locales de migración y capturas de prueba
 react-app/legacy-index.php
 react-app/menu-no-x.png
+
+# Paquetes locales para subir manualmente al hosting
+entregas/

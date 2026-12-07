@@ -136,6 +136,7 @@ export default function App() {
   const [clientPasswords,setClientPasswords] = useState(null);
   const [managedClient,setManagedClient] = useState(null);
   const [loanForm,setLoanForm] = useState(initialLoan);
+  const [managingLoanRequest,setManagingLoanRequest] = useState(null);
   const [editingLoan,setEditingLoan] = useState(null);
   const [loanVoucher,setLoanVoucher] = useState(null);
   const [loanVoucherError,setLoanVoucherError] = useState('');
@@ -152,6 +153,8 @@ export default function App() {
   const [paymentRangeEnd,setPaymentRangeEnd] = useState(today);
   const [proofs,setProofs] = useState([]);
   const [loanRequests,setLoanRequests] = useState(null);
+  const [pendingRequestCount,setPendingRequestCount] = useState(null);
+  const [requestCountRevision,setRequestCountRevision] = useState(0);
   const [loanRequestsError,setLoanRequestsError] = useState('');
   const [reviewingRequestId,setReviewingRequestId] = useState(null);
   const [deletingRequestId,setDeletingRequestId] = useState(null);
@@ -175,6 +178,36 @@ export default function App() {
     return ()=>{document.body.style.overflow=previous;window.removeEventListener('keydown',escape);};
   },[isMobile,menuOpen]);
   useEffect(() => () => clearTimeout(noticeTimer.current), []);
+  useEffect(() => {
+    if (!server) return;
+    const controller = new AbortController();
+    let loading = false;
+    const refresh = async () => {
+      if (loading || document.visibilityState === 'hidden') return;
+      loading = true;
+      try {
+        const response = await fetch('clientes-admin.php?action=loan-request-count', {
+          cache:'no-store', signal:controller.signal,
+        });
+        if (!response.ok) throw new Error();
+        const result = await response.json();
+        if (!controller.signal.aborted && Number.isSafeInteger(result.pending) && result.pending >= 0) {
+          setPendingRequestCount(result.pending);
+        }
+      } catch { /* Keep the last known count when the connection is interrupted. */ }
+      finally { loading = false; }
+    };
+    refresh();
+    const timer = setInterval(refresh, 15000);
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      controller.abort();
+      clearInterval(timer);
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [server, route, requestCountRevision]);
   useEffect(() => {
     if (!server || route!=='comprobantes') return;
     fetch('clientes-admin.php?action=list')
@@ -225,6 +258,7 @@ export default function App() {
       const result=await response.json();
       if (!response.ok) throw new Error(result.error||'No se pudo actualizar la solicitud.');
       setLoanRequests(items=>items.map(item=>item.id===request.id?{...item,estado:status}:item));
+      setRequestCountRevision(value=>value+1);
       flash(status==='atendida'?'Solicitud marcada como gestionada.':'Solicitud rechazada.');
     } catch (error) {flash(error.message);}
     finally {setReviewingRequestId(null);}
@@ -322,7 +356,7 @@ export default function App() {
     } catch (error) { flash(error.message); }
     finally { busy.current=false; setSaving(false); }
   }
-  async function commit(next, message, restore=false, clientAccess=null, disbursementVoucher=null) {
+  async function commit(next, message, restore=false, clientAccess=null, disbursementVoucher=null, loanRequestId=null) {
     if ((!data && !restore) || busy.current) { flash('Hay un guardado en curso o el registro no está disponible.'); return false; }
     if (!valid(next)) { flash('El registro contiene datos inválidos.'); return false; }
     busy.current = true; setSaving(true);
@@ -330,7 +364,7 @@ export default function App() {
     let managedRequestId = null;
     try {
       if (server) {
-        const response = await fetch('?api=1', {method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':server.token},body:JSON.stringify({revision:revision.current,data:next,restore,...(clientAccess?{client_access:clientAccess}:{}),...(disbursementVoucher?{disbursement_voucher:disbursementVoucher}:{})})});
+        const response = await fetch('?api=1', {method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':server.token},body:JSON.stringify({revision:revision.current,data:next,restore,...(clientAccess?{client_access:clientAccess}:{}),...(disbursementVoucher?{disbursement_voucher:disbursementVoucher}:{}),...(loanRequestId!==null?{loan_request_id:loanRequestId}:{})})});
         if (response.status === 409) { const detail=await response.json().catch(()=>null);flash(detail?.error||'Hubo cambios en otro dispositivo. Recarga y vuelve a introducir el movimiento.'); return false; }
         if (response.status === 401) { flash('La sesión terminó. Recarga para volver a ingresar.'); return false; }
         if (!response.ok) {
@@ -341,7 +375,10 @@ export default function App() {
         revision.current = saved.revision;
         savedAccessNotice = saved.accessNotice ?? null;
         managedRequestId = saved.managedRequestId ?? null;
-        if (managedRequestId !== null) setLoanRequests(items=>items?.map(item=>Number(item.id)===Number(managedRequestId)?{...item,estado:'atendida'}:item)??items);
+        if (managedRequestId !== null) {
+          setLoanRequests(items=>items?.map(item=>Number(item.id)===Number(managedRequestId)?{...item,estado:'atendida'}:item)??items);
+          setRequestCountRevision(value=>value+1);
+        }
         if (saved.accessSecret && clientAccess) {
           next={...next,friends:next.friends.map(friend=>friend.person===clientAccess.person?{...friend,accessSecret:saved.accessSecret}:friend)};
         }
@@ -402,25 +439,29 @@ export default function App() {
       return next;
     });
   }
-  function resetLoan() { setEditingLoan(null); setLoanForm(initialLoan());setLoanVoucher(null);setLoanVoucherError(''); }
-  function startRefinanceRequest(request) {
+  function resetLoan() { setManagingLoanRequest(null);setEditingLoan(null); setLoanForm(initialLoan());setLoanVoucher(null);setLoanVoucherError(''); }
+  function startLoanRequest(request) {
+    if (request.estado!=='pendiente') return;
     const client=friends.find(friend=>friend.dni===request.dni&&friend.person===request.nombre_cliente);
     const old=loans.find(loan=>loan.id===request.prestamo_id&&loan.person===client?.person&&remaining(loan)>0);
+    const refinancing=request.tipo==='refinanciar';
     const principal=Number(request.monto_centimos);
     const frequency=request.frecuencia;
-    if (!old || !Number.isSafeInteger(principal) || principal<=remaining(old)
+    if (!client || !['nuevo','refinanciar'].includes(request.tipo)
+      || !Number.isSafeInteger(principal) || principal<=0 || (refinancing&&(!old||principal<=remaining(old)))
       || !['week','month'].includes(frequency)) return flash('El saldo o las condiciones cambiaron. Revisa la solicitud antes de registrarla.');
     const count=frequency==='week'?4:1;
     const amount=installmentWithInterest(principal,frequency,count,data.monthlyRate??0);
     setEditingLoan(null);setLoanVoucher(null);setLoanVoucherError('');
-    setLoanForm({...initialLoan(),person:client.person,principal:String(principal/100),refinanceLoanId:old.id,
+    setManagingLoanRequest(request);setManagedClient(null);
+    setLoanForm({...initialLoan(),person:client.person,principal:String(principal/100),refinanceLoanId:refinancing?old.id:'',
       frequency,count:String(count),amount:String(amount/100),issued:current,first:firstDue(current,frequency)});
     location.hash='nuevo';
   }
   function openLoan(loan) {
     if (loan.refinance || loan.payments.some(isRefinanceSettlement)) return flash('Los datos de un préstamo vinculado a un refinanciamiento no se pueden editar por separado.');
     if (loan.payments.some(isInterestRenewal)) return flash('Para editar las condiciones, elimina primero los pagos posteriores y las renovaciones desde el más reciente.');
-    setLoanVoucher(null);setLoanVoucherError('');
+    setManagingLoanRequest(null);setLoanVoucher(null);setLoanVoucherError('');
     setEditingLoan(loan);
     setLoanForm({person:loan.person,type:loan.type,principal:String((loan.type==='new'?loan.principal:loan.originalPrincipal??0)/100),refinanceLoanId:'',issued:loan.issued??'',frequency:loan.frequency,count:String(loan.count),amount:String(loan.amount/100),first:loan.first});
     setManagedClient(null); location.hash='nuevo';
@@ -450,6 +491,10 @@ export default function App() {
     const editing=loans.find(loan => loan.id===editingLoan?.id);
     if (editingLoan && !editing) return flash('El préstamo ya no está disponible.');
     const type=editing?.type ?? 'new', person=editing?.person ?? loanForm.person;
+    if (managingLoanRequest && (editing || person!==managingLoanRequest.nombre_cliente
+      || loanForm.refinanceLoanId!==(managingLoanRequest.tipo==='refinanciar'?managingLoanRequest.prestamo_id:''))) {
+      return flash('Conserva el cliente y el préstamo de la solicitud, o cancela su gestión para registrar otra operación.');
+    }
     const count=Number(loanForm.count), entered=cents(loanForm.principal), amount=cents(loanForm.amount);
     const principal=type==='old'?amount*count:entered;
     const originalPrincipal=type==='old'&&entered>0?entered:undefined;
@@ -459,7 +504,7 @@ export default function App() {
     if (loanVoucher && (editing || type!=='new' || loanVoucher.monto_centimos!==entered-refinanceBalance)) return flash('El comprobante debe coincidir con el importe transferido. Adjunta uno nuevo.');
     if (loanForm.refinanceLoanId && server && !loanVoucher) return flash('Adjunta el comprobante del importe que enviarás al cliente.');
     if (!friends.some(friend => friend.person===person)) return flash('Selecciona un cliente registrado.');
-    if (!editing && loans.filter(loan => loan.person===person && remaining(loan)>0).length>=2) return flash('Este cliente ya tiene dos préstamos activos. Cancela uno antes de registrar otro.');
+    if (!editing && !loanForm.refinanceLoanId && loans.filter(loan => loan.person===person && remaining(loan)>0).length>=2) return flash('Este cliente ya tiene dos préstamos activos. Cancela uno antes de registrar otro.');
     if (!Number.isSafeInteger(amount)||amount<1||amount>10000000000) return flash('El monto por cuota debe estar dentro del rango permitido.');
     if (issued && editing?.payments.some(payment => payment.date < issued)) return flash('La fecha de desembolso debe ser igual o anterior a los abonos.');
     if (issued && loanForm.first < issued) return flash('La primera cuota debe vencer en la fecha de desembolso o después.');
@@ -476,7 +521,7 @@ export default function App() {
     const settlement=refinance?{id:crypto.randomUUID(),kind:'refinance-settlement',refinanceLoanId:loanId,amount:refinanceBalance,date:issued,createdAt:Date.now()}:null;
     const next={...data,loans:editing?loans.map(loan=>loan.id===editing.id?item:loan):[...loans.map(loan=>settlement&&loan.id===selectedRefinanceLoan.id?{...loan,payments:[...loan.payments,settlement]}:loan),item]};
     if (refinance&&!confirm(`¿Refinanciar ${loanForm.person}? Se compensarán ${money(refinanceBalance)} del préstamo N.º ${loans.indexOf(selectedRefinanceLoan)+1} y se transferirán ${money(refinance.disbursed)}. El nuevo préstamo será de ${money(principal)}.`)) return;
-    if (await commit(next,editing?'Préstamo actualizado.':refinance?'Refinanciamiento registrado.':'Préstamo registrado.',false,null,loanVoucher?.token??null)) resetLoan();
+    if (await commit(next,editing?'Préstamo actualizado.':refinance?'Refinanciamiento registrado.':'Préstamo registrado.',false,null,loanVoucher?.token??null,managingLoanRequest?Number(managingLoanRequest.id):null)) resetLoan();
   }
   async function deleteLoan(loan) {
     if (loan.refinance) return flash('Este préstamo está vinculado a una compensación; no se puede eliminar por separado.');
@@ -632,7 +677,7 @@ export default function App() {
 
   return <div className={`app-shell${menuOpen?'':' menu-collapsed'}`}>
     {isMobile&&menuOpen&&<div className="menu-backdrop" onClick={()=>setMenuOpen(false)} aria-hidden="true" />}
-    <aside id="main-menu" inert={!menuOpen} aria-label="Menú principal"><div className="brand"><span className="brand-mark">S/</span><span>Mis préstamos</span></div><nav>{routes.filter(([id])=>server||id!=='solicitudes').map(([id,label])=><a key={id} href={'#'+id} aria-current={route===id?'page':undefined} onClick={()=>{if(isMobile)setMenuOpen(false);}}>{label}</a>)}</nav>
+    <aside id="main-menu" inert={!menuOpen} aria-label="Menú principal"><div className="brand"><span className="brand-mark">S/</span><span>Mis préstamos</span></div><nav>{routes.filter(([id])=>server||id!=='solicitudes').map(([id,label])=><a key={id} href={'#'+id} aria-current={route===id?'page':undefined} onClick={()=>{if(isMobile)setMenuOpen(false);}}>{label}{id==='solicitudes'&&pendingRequestCount>0&&<span className="nav-request-count" role="status" aria-label={`${pendingRequestCount} solicitudes pendientes`}>{pendingRequestCount}</span>}</a>)}</nav>
       {server&&<form method="post"><input type="hidden" name="token" value={server.token}/><button name="logout" value="1">Cerrar sesión</button></form>}</aside>
     <main><header><div className="page-heading"><button className="menu-toggle" type="button" onClick={()=>setMenuOpen(open=>!open)} aria-label={menuOpen?'Ocultar menú':'Mostrar menú'} aria-controls="main-menu" aria-expanded={menuOpen}><span aria-hidden="true">☰</span></button><h1 className={route==='panel'?'panel-title':''}>{routes.find(([id])=>id===route)?.[1]??'Panel principal'}</h1></div><time dateTime={current}>{new Intl.DateTimeFormat('es-PE',{dateStyle:'long',timeZone:'America/Lima'}).format(new Date())}</time></header>
       {notice&&<p className="notice" role="status">{notice}</p>}
@@ -673,6 +718,7 @@ export default function App() {
         <Table className="clients-table" headers={['Nombre','DNI','Teléfono','Dirección','Avisos WhatsApp','Clave de acceso','Saldo pendiente','Préstamos','Acciones']} rows={friends.filter(friend=>normalize(`${friend.person} ${friend.dni} ${friend.phone}`).includes(normalize(clientSearch))).sort((a,b)=>a.person.localeCompare(b.person,'es')).map(friend=>[friend.person,friend.dni||'—',friend.phone||'—',friend.address||'—',friend.whatsappConsent?'Autorizado':'Sin autorización',<span className="client-password-cell" key={friend.person}>{!friend.dni?'—':clientPasswords===null?'No disponible':Object.prototype.hasOwnProperty.call(clientPasswords,friend.dni)?(clientPasswords[friend.dni]??'Clave anterior'):'Sin acceso'}</span>,money(sum(loans.filter(loan=>loan.person===friend.person),remaining)),<button onClick={()=>setManagedClient(friend.person)}>Ver préstamos</button>,<div className="buttons" key={friend.person}><button type="button" onClick={()=>{setShowClientPassword(false);setClientForm({...friend,previous:friend.person,password:clientPasswords?.[friend.dni]??'',originalPassword:clientPasswords?.[friend.dni]??''});requestAnimationFrame(()=>{clientFormElement.current?.scrollIntoView({behavior:window.matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth',block:'start'});clientNameInput.current?.focus({preventScroll:true});});}}>Editar</button><button className="danger-soft" onClick={()=>deleteClient(friend)}>Eliminar</button><button type="button" className="wa-button" title={whatsappNumber(friend.phone)?'Enviar información de préstamos por WhatsApp':'Agrega el teléfono del cliente'} aria-label={`WhatsApp para ${friend.person}`} disabled={!whatsappNumber(friend.phone)} onClick={()=>window.open(`https://wa.me/${whatsappNumber(friend.phone)}?text=${encodeURIComponent(clientLoansMessage(friend,loans,schedule,current))}`,'_blank','noopener,noreferrer')}/></div>])} emptyText="Todavía no hay clientes registrados."/>
       </section>}
       {route==='nuevo'&&<section><h2>{editingLoan?'Editar préstamo':selectedRefinanceLoan?'Registrar refinanciamiento':'Registrar préstamo'}</h2><form onSubmit={saveLoan}>
+        {managingLoanRequest&&<div className="refinance-summary"><strong>Solicitud de {managingLoanRequest.nombre_cliente}</strong><p>Revisa las condiciones antes de guardar. La solicitud quedará gestionada al registrar el préstamo.</p><button type="button" className="secondary" disabled={saving} onClick={resetLoan}>Cancelar gestión</button></div>}
         <label>Persona<select value={loanForm.person} disabled={Boolean(editingLoan)} required onChange={event=>changeLoan('person',event.target.value)}><option value="">Selecciona un cliente</option>{friends.map(friend=><option key={friend.person}>{friend.person}</option>)}</select></label>
         {!editingLoan&&loanForm.person&&refinanceOptions.length>0&&<label>Operación<select value={loanForm.refinanceLoanId} onChange={event=>changeLoan('refinanceLoanId',event.target.value)}><option value="">Préstamo nuevo</option>{refinanceOptions.map(loan=><option key={loan.id} value={loan.id}>Refinanciar préstamo N.º {loans.indexOf(loan)+1} · saldo {money(remaining(loan))}</option>)}</select></label>}
         <label>{loanForm.type==='old'?'Monto prestado originalmente (S/, opcional)':'Monto prestado (S/)'}<input type="number" min=".01" step=".01" max="100000000" required={loanForm.type==='new'} disabled={analyzingLoanVoucher} value={loanForm.principal} onChange={event=>changeLoan('principal',event.target.value)}/></label>
@@ -712,7 +758,7 @@ export default function App() {
               proof.estado==='pendiente'?<div className="buttons" key={proof.id}><button disabled={analyzingProofId===Number(proof.id)||saving} onClick={()=>analyzeProof(proof)}>{analyzingProofId===Number(proof.id)?'Analizando…':'Analizar voucher'}</button><button className="secondary" disabled={saving} onClick={()=>openProofConfirm(proof)}>Registrar manualmente</button><button className="danger-soft" disabled={saving} onClick={()=>reviewProof(proof,'rechazado')}>Rechazar</button></div>:proof.estado==='rechazado'?<button key={proof.id} className="danger-soft" disabled={saving||deletingProofId!==null} onClick={()=>deleteProof(proof)}>{deletingProofId===Number(proof.id)?'Eliminando…':'Eliminar'}</button>:'—'];
           })} emptyText="Todavía no hay capturas recibidas."/>
       </section>}
-      {route==='solicitudes'&&<section><h2>Solicitudes de préstamos</h2><p className="muted">Comprueba el saldo actual y acuerda las condiciones con el cliente. Para refinanciar, ve a Préstamos, selecciona al cliente y el préstamo que se compensará. Adjunta el comprobante por la diferencia transferida y marca la solicitud como gestionada después de guardar.</p>
+      {route==='solicitudes'&&<section><h2>Solicitudes de préstamos</h2><p className="muted">Pulsa Gestionar préstamo para abrir el registro con los datos de la solicitud. Revisa las condiciones y guarda el préstamo nuevo o refinanciamiento. La solicitud quedará gestionada automáticamente al guardar; en un refinanciamiento, adjunta el comprobante de la diferencia transferida.</p>
         {!server?<p>Las solicitudes están disponibles en la versión del servidor.</p>:loanRequestsError?<p role="alert">{loanRequestsError}</p>:loanRequests===null?<p role="status">Cargando solicitudes…</p>:<Table className="loan-requests-table" headers={['Fecha','Cliente','Solicitud','Monto solicitado','Depósito','Refinanciamiento','Estado','Acciones']} rows={loanRequests.map(request=>{
           const loan=loans.find(item=>item.id===request.prestamo_id);
           return [<span key="fecha">{request.creado?.slice(0,10).split('-').reverse().join('/') || '—'}<small className="loan-request-secondary">{request.creado?.slice(11,16)}</small></span>,
@@ -722,7 +768,7 @@ export default function App() {
             <span key="deposito">{request.deposito_medio==='yape'?'Yape':request.deposito_medio==='plin'?'Plin':'No indicado'}{Number(request.tiene_qr)===1&&<small className="loan-request-secondary"><a href={`clientes-admin.php?action=request-qr&id=${encodeURIComponent(request.id)}`} target="_blank" rel="noopener noreferrer">Ver QR</a></small>}</span>,
             request.tipo==='refinanciar'?<span key="refinanciamiento">Préstamo {loan?`N.º ${loans.indexOf(loan)+1}`:request.prestamo_id||'—'}<small className="loan-request-secondary">Saldo al solicitar: {money(Number(request.saldo_descontar_centimos))}</small><small className="loan-request-secondary">Diferencia: {money(Number(request.diferencia_centimos))}</small>{loan&&<small className="loan-request-secondary">Saldo actual: {money(remaining(loan))}</small>}</span>:'—',
             request.estado==='pendiente'?'Pendiente':request.estado==='atendida'?'Gestionada':'Rechazada',
-            request.estado==='pendiente'?<div className="buttons loan-request-actions" key={request.id}>{request.tipo==='refinanciar'&&<button type="button" disabled={reviewingRequestId!==null||deletingRequestId!==null} onClick={()=>startRefinanceRequest(request)}>Registrar refinanciamiento</button>}<button type="button" className="secondary" disabled={reviewingRequestId!==null||deletingRequestId!==null} onClick={()=>reviewLoanRequest(request,'atendida')}>Marcar como gestionada</button><button type="button" className="danger-soft" disabled={reviewingRequestId!==null||deletingRequestId!==null} onClick={()=>reviewLoanRequest(request,'rechazada')}>Rechazar</button></div>:request.estado==='rechazada'?<button type="button" key={request.id} className="danger-soft" disabled={deletingRequestId!==null||reviewingRequestId!==null} onClick={()=>deleteLoanRequest(request)}>{deletingRequestId===Number(request.id)?'Eliminando…':'Eliminar'}</button>:'—'];
+            request.estado==='pendiente'?<div className="buttons loan-request-actions" key={request.id}><button type="button" disabled={reviewingRequestId!==null||deletingRequestId!==null} onClick={()=>startLoanRequest(request)}>Gestionar préstamo</button><button type="button" className="danger-soft" disabled={reviewingRequestId!==null||deletingRequestId!==null} onClick={()=>reviewLoanRequest(request,'rechazada')}>Rechazar</button></div>:request.estado==='rechazada'?<button type="button" key={request.id} className="danger-soft" disabled={deletingRequestId!==null||reviewingRequestId!==null} onClick={()=>deleteLoanRequest(request)}>{deletingRequestId===Number(request.id)?'Eliminando…':'Eliminar'}</button>:'—'];
         })} emptyText="No hay solicitudes registradas."/>}
       </section>}
       {route==='morosidad'&&<section><h2>Morosidad</h2><p>Saldo vencido <strong>{money(sum(overdue,item=>item.left))}</strong></p><Table headers={['Cliente','Cuotas vencidas','Vencimiento más antiguo','Saldo vencido']} rows={[...overdue.reduce((groups,item)=>{const group=groups.get(item.loan.person)??{count:0,total:0,first:item.date};group.count++;group.total+=item.left;groups.set(item.loan.person,group);return groups;},new Map())].map(([person,group])=>[person,group.count,dateFormat(group.first),money(group.total)])} emptyText="No hay cuotas vencidas."/></section>}

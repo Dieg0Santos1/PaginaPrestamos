@@ -43,13 +43,16 @@ if (is_array($message) && array_is_list($message)) {
 if (!is_array($message)) {
     exit('{"received":true}');
 }
+require_once __DIR__.'/prestamos-whatsapp-bot.php';
+$message = botUnwrapMessage($message);
 $fromMe = !empty($message['key']['fromMe']);
 if (($eventType === 'messages.received' && $fromMe)
     || ($eventType === 'message.sent' && !$fromMe)) exit('{"received":true}');
 $outgoing = $fromMe && $eventType !== 'messages.received';
-$body = $message['messageBody'] ?? $message['message']['conversation']
-    ?? $message['message']['extendedTextMessage']['text'] ?? '';
-$command = is_string($body) ? strtolower(trim($body)) : '';
+$body = botMessageText($message);
+// Ignore content-free notifications before deduplication: a later event may carry the text.
+if ($body === '' && !isset($message['message']['imageMessage'])) exit('{"received":true}');
+$command = botNormalize($body);
 $adminDigits = preg_replace('/\D+/', '', (string) ($config['whatsapp_bot_admin_phone'] ?? '+51929961290'));
 $adminPhone = preg_match('/^(?:51)?9\d{8}$/D', $adminDigits)
     ? '+'.(strlen($adminDigits) === 9 ? '51'.$adminDigits : $adminDigits) : null;
@@ -66,7 +69,6 @@ if (!is_string($id) || $id === '' || strlen($id) > 187
     exit('{"received":true}');
 }
 $phone = '+'.(strlen($digits) === 9 ? '51'.$digits : $digits);
-require_once __DIR__.'/prestamos-whatsapp-bot.php';
 
 try {
     $db = new PDO('mysql:host='.$config['host'].';dbname='.$config['database'].';charset=utf8mb4',
@@ -82,7 +84,8 @@ try {
         if (!$seen->fetchColumn()) {
             $enabled = $command === 'bot on' ? 1 : 0;
             $db->prepare('UPDATE whatsapp_bot_control SET enabled=? WHERE id=1')->execute([$enabled]);
-            $reply = $enabled ? 'Bot de préstamos activado.' : 'Bot de préstamos desactivado.';
+            $reply = $enabled ? "Bot de préstamos activado.\n".botHelp('menu', [])
+                : 'Bot de préstamos desactivado. Los clientes pueden iniciar atención escribiendo PRÉSTAMOS o enviando un comprobante de Yape o Plin.';
             $enqueue = $db->prepare("INSERT INTO whatsapp_outbox
                 (message_key, kind, loan_id, recipient, message_text)
                 VALUES (?, 'bot', ?, ?, ?)");
@@ -92,15 +95,6 @@ try {
         exit('{"received":true}');
     }
     $enabled = (int) $db->query('SELECT enabled FROM whatsapp_bot_control WHERE id=1')->fetchColumn();
-    if ($enabled !== 1 && !isset($message['message']['imageMessage'])) {
-        $existing = $db->prepare('SELECT step FROM whatsapp_bot_sessions WHERE phone=?');
-        $existing->execute([$phone]);
-        $currentStep = $existing->fetchColumn();
-        if (!in_array($currentStep, ['proof_loan', 'proof_amount', 'proof_image'], true)) {
-            $db->commit();
-            exit('{"received":true}');
-        }
-    }
     $row = $db->query('SELECT datos FROM registro WHERE id=1 FOR UPDATE')->fetch(PDO::FETCH_ASSOC);
     $data = json_decode($row['datos'] ?? '{}', true, 512, JSON_THROW_ON_ERROR);
     $client = null;
@@ -121,7 +115,7 @@ try {
         exit('{"received":true}');
     }
     $db->prepare("INSERT IGNORE INTO whatsapp_bot_sessions (phone, step, payload)
-        VALUES (?, 'menu', '{}')")->execute([$phone]);
+        VALUES (?, 'closed', '{}')")->execute([$phone]);
     $session = $db->prepare('SELECT step, payload, updated_at FROM whatsapp_bot_sessions WHERE phone=? FOR UPDATE');
     $session->execute([$phone]);
     $state = $session->fetch(PDO::FETCH_ASSOC);
@@ -133,12 +127,12 @@ try {
     }
     $expired = strtotime((string) $state['updated_at']) < time() - 3600;
     if ($expired) $db->prepare('DELETE FROM whatsapp_bot_media WHERE phone=?')->execute([$phone]);
-    $step = $expired && $state['step'] !== 'closed' ? 'menu' : (string) $state['step'];
+    $step = $expired ? 'closed' : (string) $state['step'];
     $payload = $expired ? [] : json_decode($state['payload'], true, 512, JSON_THROW_ON_ERROR);
-    if ($enabled !== 1 && isset($message['message']['imageMessage'])
-        && !in_array($step, ['proof_loan', 'proof_amount', 'proof_image'], true)) {
-        $step = 'menu';
-        $payload = [];
+    if (!botAcceptsMessage($enabled === 1, $step, botNormalize((string) $body),
+        isset($message['message']['imageMessage']))) {
+        $db->commit();
+        exit('{"received":true}');
     }
     [$nextStep, $nextPayload, $reply] = botProcess($db, $config, $message, $client,
         $step, $payload, $data);
